@@ -1,19 +1,14 @@
-# Code Mode Query (`openapi_query`) & Semantic Diff (`openapi_diff`)
+# Code Mode Query, Diagnostics, Inspect & Semantic Diff
 
 ## `openapi_query`
 
-`openapi_query` evaluates synchronous JavaScript expressions, arrow functions, or statement bodies with `return`. The tool accepts `code` (required, up to 16,384 characters), optional `root` and `spec_path`, and optional integer `max_bytes`.
+`openapi_query` evaluates synchronous JavaScript expressions, arrow functions, or statement bodies with `return`. The tool accepts non-empty `code` (required, 1–16,384 characters with at least one non-whitespace character), optional `root` and `spec_path`, and optional integer `max_bytes` (1–1,048,576; default `16384`). When `spec_path` is omitted, a non-breaking `Resolved spec: <path>` text note is appended in a second content block while `content[0].text` and `structuredContent` remain pure query JSON.
 
 ```js
 helpers.op('POST', '/orders')
-```
-
-```js
 helpers.example('POST', '/orders', '422')
-```
-
-```js
 helpers.schemaRefs('ProblemDetails')
+helpers.meta()
 ```
 
 ### Built-in Read-Only `helpers`
@@ -23,6 +18,7 @@ Inside the QuickJS guest runtime, a frozen `helpers` global is exposed alongside
 - `helpers.op(method, path)`: Returns the merged operation contract with path-level + operation-level `parameters` combined (operation overrides path on matching `in` + `name`), effective `security` (inheriting top-level `spec.security` unless overridden), and `sourceLocation`.
 - `helpers.example(method, path, statusCode?)` or `helpers.example(schema)`: Deterministically synthesizes JSON sample payloads (honoring `example`/`examples` → `const` → `default` → `enum` → `format` → `type`, merging `allOf`, respecting `readOnly`/`writeOnly`, and safely terminating `[Circular: ...]` markers).
 - `helpers.schemaRefs(schemaName?)`: Returns reverse references (`[{ method, path, section }]`) recorded during `$ref` resolution before inlining.
+- `helpers.meta()`: Returns `{ specPath, rootDir, title, version, openapiVersion }` for the active loaded specification.
 
 ### Execution & Resource Bounds
 
@@ -32,9 +28,16 @@ Inside the QuickJS guest runtime, a frozen `helpers` global is exposed alongside
 
 ---
 
+## `openapi_diagnostics` & `openapi_inspect`
+
+- `openapi_diagnostics({ root?, spec_path?, max_bytes? })`: Runs `diagnoseOpenApiSpec` directly as an MCP tool, supporting explicit `root` overrides (within `--root` when pinned) for clients that do not expose resource templates.
+- `openapi_inspect({ target?, root?, spec_path?, q?, tag?, method?, pathPrefix?, operationId?, missingErrorContracts?, usedByPath?, unusedOnly?, offset?, limit?, max_bytes? })`: Discovers workspace specs (`target: "catalog"`) or queries endpoint/schema indexes (`target: "endpoints"` [default] or `"schemas"`, `limit` `1–100`, default `20` when paginated). When an unfiltered index exceeds `max_bytes`, it automatically falls back to a paginated slice (`limit: 20`).
+
+---
+
 ## `openapi_diff`
 
-`openapi_diff` compares two local OpenAPI specifications inside the configured workspace (`base_spec_path` vs `target_spec_path`, plus optional `root` and `max_bytes`).
+`openapi_diff` compares two local OpenAPI specifications inside the configured workspace (`base_spec_path` vs `target_spec_path`, plus optional `root`, `include_non_breaking`, and `max_bytes`).
 
 ```json
 {
@@ -43,6 +46,8 @@ Inside the QuickJS guest runtime, a frozen `helpers` global is exposed alongside
 }
 ```
 
-It returns `hasBreakingChanges`, `summary` (`breakingCount`, `nonBreakingCount`, `addedEndpoints`, `removedEndpoints`, `truncated`), `breaking[]`, and `nonBreaking[]`, classifying:
-- **Breaking:** removed endpoints, removed response status codes or media types, new required parameters or request properties, optional-to-required request changes, required-to-optional response changes, schema type changes, removed request enum values, added response enum values.
+It returns `hasBreakingChanges`, `summary` (`breakingCount`, `nonBreakingCount`, `addedEndpoints`, `removedEndpoints`, `totalChanges`, `truncated`), `breaking[]`, and `nonBreaking[]`, capping `breaking` and `nonBreaking` at 250 items independently so non-breaking volume never starves breaking detections. If serialized JSON exceeds `max_bytes` (default 16 KiB) or `include_non_breaking: false` is passed, all `breaking` entries are preserved while `nonBreaking` is returned empty with `nonBreakingSummary` (counts by change code) and `nonBreakingTruncatedByBudget: true` or `nonBreakingOmitted: true`.
+
+Classifications:
+- **Breaking:** removed endpoints, removed parameters, removed response status codes or media types, new required parameters or request properties, optional-to-required request changes, required-to-optional response changes, schema type changes, removed request enum values, added response enum values.
 - **Non-breaking:** added endpoints, newly deprecated endpoints, new optional request parameters/properties, added response statuses or properties, new request media types.

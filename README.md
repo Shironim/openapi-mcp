@@ -11,12 +11,12 @@
 
 ## Key Capabilities
 
-- **Monorepo Spec Discovery (`openapi://specs/catalog`)** — Scans workspaces for OpenAPI entry files while skipping symlinks, unreadable directories (`EACCES`/`EPERM`), and build or dependency folders (`node_modules`, `vendor`, `dist`, `.git`, etc.).
-- **Indexed Endpoints & Paginated Search (`openapi://endpoints/index`, `openapi://endpoints/search`)** — Summarizes HTTP methods, paths, `2xx`/`4xx`/`5xx` status codes, error bodies, auth schemes, deprecation flags, and `{ file, line }` source locations, soft-capped at `64 KB`.
-- **Schema Index & Reverse References (`openapi://schemas/index`, `openapi://schemas/search`)** — Lists `components.schemas` / `definitions` with required fields, properties, `unusedSchemas`, source locations, and reverse `usedBy` operation references.
-- **Single-Pass Contract Diagnostics (`openapi://spec/diagnostics`, `openapi-mcp check`)** — Reports broken `$ref`s, duplicate `operationId`s, undeclared path parameters, unknown security schemes, and missing error contracts in one pass.
-- **Sandboxed Query Engine (`openapi_query`)** — Runs read-only JavaScript in QuickJS WASM against frozen `spec` and built-in `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`).
-- **Semantic Contract Diff (`openapi_diff`, `openapi-mcp diff`)** — Compares two local specifications and classifies changes into `breaking` and `nonBreaking`.
+- **Monorepo & Dynamic Root Discovery (`openapi://specs/catalog`, `openapi_inspect`)** — Scans workspaces for OpenAPI entry files while skipping symlinks, unreadable directories (`EACCES`/`EPERM`), and build or dependency folders (`node_modules`, `vendor`, `dist`, `.git`, etc.). Supports MCP `roots/list` auto-binding (when `--root` is not pinned) plus per-request `?root=`/`root` overrides.
+- **Indexed Endpoints & Paginated Search (`openapi://endpoints/index`, `openapi://endpoints/search`, `openapi_inspect`)** — Summarizes HTTP methods, paths, `2xx`/`4xx`/`5xx` status codes, error bodies, auth schemes, deprecation flags, and `{ file, line }` source locations, soft-capped at `64 KiB`.
+- **Schema Index & Reverse References (`openapi://schemas/index`, `openapi://schemas/search`, `openapi_inspect`)** — Lists `components.schemas` / `definitions` with required fields, properties, `unusedSchemas`, source locations, and reverse `usedBy` operation references.
+- **Single-Pass Contract Diagnostics (`openapi://spec/diagnostics`, `openapi_diagnostics`, `openapi-mcp check`)** — Reports broken `$ref`s, duplicate `operationId`s, undeclared path parameters (including external `$ref`s), unknown security schemes, missing error contracts, and protected operations missing `401`/`403` responses in one pass.
+- **Sandboxed Query Engine (`openapi_query`)** — Runs read-only JavaScript in QuickJS WASM against frozen `spec` and built-in `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`, `helpers.meta`).
+- **Semantic Contract Diff (`openapi_diff`, `openapi-mcp diff`)** — Compares two local specifications and classifies changes into `breaking` and `nonBreaking`, preserving all `breaking` findings even when `nonBreaking` exceeds the default `16 KiB` budget (via graceful compaction or `include_non_breaking: false`).
 - **MCP Prompts & Agent Skill** — Ships four guided prompts (`sync-frontend-api`, `audit-error-contracts`, `review-breaking-changes`, `generate-test-fixtures`) and a portable Agent Skill at [skills/use-openapi-mcp/SKILL.md](skills/use-openapi-mcp/SKILL.md).
 
 ## Installation
@@ -61,53 +61,36 @@ bunx @dimassetoid/openapi-mcp serve
 
 ### MCP Client Setup
 
-Add `openapi-mcp` to your MCP client configuration (for example `.mcp.json`):
+Add `openapi-mcp` to `.mcp.json` or your MCP client configuration. Omit `--root` to auto-bind via MCP `roots/list` (or pass `root` per call), or pin `--root` to enforce a strict workspace boundary:
 
 ```json
 {
   "mcpServers": {
     "openapi-mcp": {
       "command": "openapi-mcp",
-      "args": ["serve", "--root", "/path/to/repo"]
+      "args": ["serve"]
     }
   }
 }
 ```
 
-Once connected, ask your agent:
+Verify the installation and ask your agent:
+
+```sh
+openapi-mcp check --root /path/to/repo
+```
 
 > Which endpoint creates an order, what does its `422` validation schema look like, and what is a valid example payload?
 
-### CI & Local CLI
-
-Run contract diagnostics or breaking-change checks directly in your terminal or CI pipeline:
+### CLI Quick Reference
 
 ```sh
+openapi-mcp serve [--root <dir>] [--spec <path>]
 openapi-mcp check --root . --spec openapi.yml --strict
 openapi-mcp diff openapi.yml openapi-v2.yml --fail-on-breaking
 ```
 
-## CLI Reference
-
-```text
-openapi-mcp <command> [options]
-```
-
-| Command | Description |
-| --- | --- |
-| `serve` | Start the MCP server over `stdio` (also starts automatically when stdin is piped) |
-| `check` | Validate an OpenAPI spec and report contract issues |
-| `diff <base> <target>` | Compare two local OpenAPI specs for breaking changes |
-
-| Option | Description |
-| --- | --- |
-| `--root <dir>` | Workspace root directory (defaults to current directory) |
-| `--spec <path>` | Path to OpenAPI spec file (`serve`, `check`) |
-| `--strict` | Exit with code `1` if warnings are found (`check`) |
-| `--fail-on-breaking` | Exit with code `1` if breaking changes are found (`diff`) |
-| `--json` | Output results as JSON (`check`, `diff`) |
-| `-h, --help` | Show help message (written to `stderr`) |
-| `-v, --version` | Show version number (written to `stderr`) |
+See [Getting Started & CLI Reference](docs/feature/getting-started.md#cli-reference) for the full option table (`--json`, `-h`/`--help`, `-v`/`--version`) and monorepo setup.
 
 ## Documentation
 
@@ -115,18 +98,15 @@ openapi-mcp <command> [options]
 - [Getting Started, MCP Setup & CLI Reference](docs/feature/getting-started.md)
 - [Specification Loader, `$ref` Resolution & Source Mapping](docs/feature/spec-loader.md)
 - [Indexes, Diagnostics & Workflow Prompts](docs/feature/index-and-prompts.md)
-- [Code Mode Query (`openapi_query`) & Semantic Diff (`openapi_diff`)](docs/feature/openapi-query.md)
+- [Code Mode Query (`openapi_query`), Diagnostics, Inspect & Semantic Diff (`openapi_diff`)](docs/feature/openapi-query.md)
 - [Agent Skill Playbook (`use-openapi-mcp`)](skills/use-openapi-mcp/SKILL.md)
 
 ## Development
 
+Run the local verification suite (see [Getting Started](docs/feature/getting-started.md#development--verification) for all packaging and binary targets):
+
 ```sh
-bun install
-bun run typecheck
-bun test
-bun run build
-bun run compile:all          # Build standalone binaries into release/
-sh scripts/verify-package.sh # Verify npm tarball, TypeScript consumer, and stdio smoke test
+bun install && bun run typecheck && bun test && bun run build
 ```
 
 ## License

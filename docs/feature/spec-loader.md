@@ -11,17 +11,17 @@ For monorepos or nested services, read `openapi://specs/catalog` and pass the de
 Relative `$ref` paths are resolved from the referring file. The loader accepts local regular files inside the workspace and resolves JSON Pointer fragments, including percent-encoding, escaped keys (`~0`, `~1`), and empty keys. Remote references and paths whose canonical `realpath` escapes the workspace boundary are rejected.
 
 - Missing referenced files raise `REF_FILE_NOT_FOUND`, identifying both the referring file and missing target.
-- Missing entry specifications cause index and search resources to return `status: "spec_not_found"` with the candidate paths checked.
+- When an entry specification is missing, `openapi://endpoints/*`, `openapi://schemas/*`, and `openapi://spec/diagnostics` resources return `status: "spec_not_found"` with checked candidates, whereas MCP tools (`openapi_query`, `openapi_diagnostics`, `openapi_inspect`) return `isError: true` (`SPEC_NOT_FOUND` / `SPEC_FILE_NOT_FOUND`) and `openapi-mcp check` exits `1`.
 
 Cyclic references are tracked by object identity and replaced with a `[Circular: <ref>]` marker so recursive schemas remain inspectable without infinite expansion.
 
-For OpenAPI 3.1 Schema Objects with sibling keywords alongside `$ref`, the target schema is preserved via `allOf` alongside the local keywords. Schema-resource identifiers (`$id`), named anchors (`$anchor`), and dynamic references (`$dynamicRef`) are outside the supported resolver subset and raise an error if encountered.
+For OpenAPI 3.1 Schema Objects with sibling keywords alongside `$ref`, the target schema is preserved via `allOf` alongside the local keywords. Schema-resource identifiers (`$id`) and dynamic references (`$dynamicRef`) are outside the supported resolver subset and raise `INVALID_REF`; named `$anchor` definitions are not resolved as fragment anchors.
 
 ## Source Mapping & Reverse Schema Usage
 
 `loadOpenApiSpec` parses each YAML/JSON file once using `yaml` v2 `parseDocument` and `LineCounter` ([source-map.ts](../../src/engine/source-map.ts)), producing 1-based `{ file, line, col }` `sourceLocations` for paths, operations, and component schemas without a second parse pass.
 
-During `$ref` expansion, before inlining removes reference boundaries, the loader builds a reverse usage map (`schemaUsages`) linking each local `components.schemas` / `definitions` entry to the operations and sections (`requestBody`, `parameters`, `response:<status>`) that reference it. Both `sourceLocations` and `schemaUsages` are frozen and exposed to indexes and sandbox `helpers`.
+During `$ref` expansion, before inlining removes reference boundaries, the loader builds a reverse usage map (`schemaUsages`) linking each local `components.schemas` / `definitions` entry to the operations and sections (`requestBody`, `parameters`, `response:<status>`, or `operation`) that reference it. Both `sourceLocations` and `schemaUsages` are frozen and exposed to indexes and sandbox `helpers`.
 
 ## Caching & Resource Limits
 
@@ -30,4 +30,4 @@ The loader caches up to eight entry specifications keyed by workspace root and c
 Safety limits enforced during loading:
 - **Source files:** max 128 files, max 8 MiB cumulative input
 - **Expansion:** max 250,000 node visits, max depth 128, max 8 MiB serialized snapshot
-- **Error codes:** `SPEC_NOT_FOUND`, `REF_FILE_NOT_FOUND`, `INVALID_REF`, `PATH_TRAVERSAL_DENIED`, `SPEC_LIMIT`
+- **Error codes:** `WORKSPACE_NOT_FOUND`, `INVALID_SPEC_PATH`, `SPEC_NOT_FOUND`, `SPEC_FILE_NOT_FOUND`, `REF_FILE_NOT_FOUND`, `INVALID_REF`, `REMOTE_REF_DENIED`, `PATH_TRAVERSAL_DENIED`, `SPEC_PARSE_ERROR`, `SPEC_CHANGED`, `SPEC_LIMIT`

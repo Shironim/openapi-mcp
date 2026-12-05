@@ -22,21 +22,22 @@ Prefer `openapi-mcp` over reading raw `openapi.yml`/`openapi.json` files directl
 
 | Intent | MCP Resource / Tool | Purpose |
 | --- | --- | --- |
-| **Discover specs in a monorepo** | `read_resource("openapi://specs/catalog")` | Finds entry specs while skipping unreadable (`EACCES`) and build/vendor directories; pass the chosen `spec_path` consistently thereafter. |
-| **List endpoints & error coverage** | `read_resource("openapi://endpoints/index")` | Lists methods, paths, `2xx`/`4xx`/`5xx` codes, `errorBodies`, `security`, `deprecated`, `tags`, and `sourceLocation` (`{ file, line }`). Soft-capped at `64 KB`. |
-| **Filter & paginate large indexes** | `read_resource("openapi://endpoints/search?q=orders&method=POST&pathPrefix=/api&tag=Checkout&missingErrorContracts=false&limit=20&offset=0&spec_path=...")` | Avoids oversized responses; follow `nextUri` for subsequent pages. |
-| **List schemas & their consumers** | `read_resource("openapi://schemas/index")` or `openapi://schemas/search?q=Order&unusedOnly=false&usedByPath=/orders` | Exposes `required`, `properties`, `sourceLocation`, and pre-expansion `usedBy` references. |
-| **Validate contract health** | `read_resource("openapi://spec/diagnostics")` (`?spec_path=...`) | Reports all broken `$ref`s, duplicate `operationId`, undeclared `{path}` params, unknown `security` schemes, and missing error contracts in one pass. |
-| **Inspect one merged operation** | `openapi_query({ code: "helpers.op('POST', '/orders')", spec_path? })` | Merges path + operation `parameters`, resolves effective `security` (respecting `[]`), and attaches `sourceLocation` for direct YAML/JSON navigation. |
-| **Generate deterministic sample payloads** | `openapi_query({ code: "helpers.example('POST', '/orders', '201')", spec_path? })` | Generates format-aware, circular-safe JSON samples respecting `readOnly`/`writeOnly` fields (also accepts `helpers.example(schema)`). |
-| **Find endpoints using a schema** | `openapi_query({ code: "helpers.schemaRefs('Order')", spec_path? })` | Returns `[{ method, path, section }]` captured prior to `$ref` expansion. |
-| **Detect breaking changes** | `openapi_diff({ base_spec_path, target_spec_path })` | Classifies `breaking` vs `non_breaking` changes across endpoints, parameters, request bodies, and responses. |
+| **Discover specs in a monorepo** | `read_resource("openapi://specs/catalog")` or `openapi_inspect({ target: "catalog", root? })` | Finds entry specs while skipping unreadable (`EACCES`) and build/vendor directories; pass `root` and `spec_path` consistently thereafter. |
+| **List endpoints & error coverage** | `read_resource("openapi://endpoints/index")` or `openapi_inspect({ target: "endpoints", root?, spec_path? })` | Lists methods, paths, `2xx`/`4xx`/`5xx` codes, `errorBodies`, `security`, `deprecated`, `tags`, and `sourceLocation` (`{ file, line }`). |
+| **Filter & paginate large indexes** | `openapi_inspect({ target: "endpoints", q?, method?, pathPrefix?, tag?, operationId?, missingErrorContracts?, limit: 20, offset: 0, root?, spec_path? })` or `openapi://endpoints/search?...` | Avoids oversized responses; follow `nextUri` (resource) or `hasMore`/`offset` (tool) for subsequent pages. |
+| **List schemas & their consumers** | `openapi_inspect({ target: "schemas", q?, unusedOnly?, usedByPath?, root?, spec_path? })` or `openapi://schemas/index` / `openapi://schemas/search` | Exposes `required`, `properties`, `sourceLocation`, and pre-expansion `usedBy` references. |
+| **Validate contract health** | `openapi_diagnostics({ root?, spec_path? })` or `read_resource("openapi://spec/diagnostics?root=...&spec_path=...")` | Reports all broken `$ref`s, duplicate `operationId`, undeclared `{path}` params, unknown `security` schemes, missing error contracts, and auth `401`/`403` coverage in one pass. |
+| **Inspect one merged operation** | `openapi_query({ code: "helpers.op('POST', '/orders')", root?, spec_path? })` | Merges path + operation `parameters`, resolves effective `security` (respecting `[]`), and attaches `sourceLocation`. Use `helpers.meta()` to confirm the active `specPath`. |
+| **Generate deterministic sample payloads** | `openapi_query({ code: "helpers.example('POST', '/orders', '201')", root?, spec_path? })` | Generates format-aware, circular-safe JSON samples respecting `readOnly`/`writeOnly` fields (also accepts `helpers.example(schema)`). |
+| **Find endpoints using a schema** | `openapi_query({ code: "helpers.schemaRefs('Order')", root?, spec_path? })` | Returns `[{ method, path, section }]` captured prior to `$ref` expansion. |
+| **Detect breaking changes** | `openapi_diff({ base_spec_path, target_spec_path, root?, include_non_breaking? })` | Classifies `breaking` vs `non_breaking` changes across endpoints, parameters, request bodies, and responses; preserves all `breaking` items even when `non_breaking` exceeds `max_bytes`. |
 
 ## Client Compatibility
 
-MCP clients that only expose `resources/list` (and not `resources/templates/list`) can still pass query parameters directly to `read_resource`:
-- `openapi://endpoints/index?spec_path=<path>`
-- `openapi://endpoints/search?q=<term>&limit=20&spec_path=<path>`
-- `openapi://schemas/index?spec_path=<path>`
-- `openapi://schemas/search?q=<term>&limit=20&spec_path=<path>`
-- `openapi://spec/diagnostics?spec_path=<path>`
+MCP clients that only expose `resources/list` (and not `resources/templates/list`) can pass query parameters directly to `read_resource` or use the `openapi_inspect` / `openapi_diagnostics` tools with `root` and `spec_path`:
+- `openapi://specs/catalog?root=<dir>`
+- `openapi://endpoints/index?root=<dir>&spec_path=<path>`
+- `openapi://endpoints/search?q=<term>&limit=20&root=<dir>&spec_path=<path>`
+- `openapi://schemas/index?root=<dir>&spec_path=<path>`
+- `openapi://schemas/search?q=<term>&limit=20&root=<dir>&spec_path=<path>`
+- `openapi://spec/diagnostics?root=<dir>&spec_path=<path>`

@@ -73,12 +73,22 @@ To pin a workspace boundary and default spec file:
 openapi-mcp serve --root /path/to/repo --spec api/openapi.yml
 ```
 
+When `--root` is not pinned and the MCP client advertises the `roots` capability (`roots/list` and `notifications/roots/list_changed`), `openapi-mcp` automatically binds its default workspace root to the client's first local `file://` root.
+
+Verify the binary and run a quick contract check against a local workspace:
+
+```sh
+openapi-mcp --version
+openapi-mcp check --root /path/to/repo
+```
+
 ## Working with Multiple Specs (Monorepos)
 
-Start the server with `--root /path/to/repo`. Read `openapi://specs/catalog` to discover conventional spec paths across projects, then pass `spec_path` per request:
+Start the server with `--root /path/to/repo` (or pass `root` per request). Read `openapi://specs/catalog` (or call `openapi_inspect({ target: "catalog", root })`) to discover conventional spec paths across projects, then pass `root` and `spec_path` per request:
 
-- **Endpoint index:** `openapi://endpoints/index?spec_path=apps/billing/openapi.yaml`
+- **Endpoint index:** `openapi://endpoints/index?spec_path=apps/billing/openapi.yaml` (or `openapi_inspect({ target: "endpoints", spec_path: "apps/billing/openapi.yaml" })`)
 - **Endpoint search:** `openapi://endpoints/search?spec_path=apps/billing/openapi.yaml&q=invoice`
+- **Diagnostics:** `openapi://spec/diagnostics?spec_path=apps/billing/openapi.yaml` (or `openapi_diagnostics({ spec_path: "apps/billing/openapi.yaml" })`)
 - **Query:** `openapi_query({ spec_path: "apps/billing/openapi.yaml", code: "spec.info.title" })`
 
 URI-encode path values when needed. Without `spec_path`, the server uses `--spec` (if configured) or checks conventional filenames (`openapi.yml`, `openapi.yaml`, `openapi.json`) in the workspace root, `api/`, and `docs/`, in that order. Per-request `spec_path` selections do not mutate the server default.
@@ -112,9 +122,9 @@ Copy [skills/use-openapi-mcp/SKILL.md](../../skills/use-openapi-mcp/SKILL.md) in
 
 ## Inspecting an API Workflow
 
-1. **Select a spec:** In a monorepo, read `openapi://specs/catalog` and pass the chosen `spec_path` to subsequent calls.
-2. **Locate an operation:** Read `openapi://endpoints/index` or query `openapi://endpoints/search?q=orders&limit=20` (follow `nextUri` for additional pages).
-3. **Inspect the contract:** Call `openapi_query` with `helpers.op('POST', '/orders')` or `helpers.example('POST', '/orders', '422')` to inspect merged parameters, auth, and response schemas.
+1. **Select a spec:** In a monorepo, read `openapi://specs/catalog` (optionally `?root=...`) or call `openapi_inspect({ target: "catalog", root })` and pass the chosen `spec_path` to subsequent calls.
+2. **Locate an operation:** Read `openapi://endpoints/index`, query `openapi://endpoints/search?q=orders&limit=20`, or call `openapi_inspect({ target: "endpoints", q: "orders", limit: 20 })`.
+3. **Inspect the contract:** Call `openapi_query` with `helpers.op('POST', '/orders')` or `helpers.example('POST', '/orders', '422')` to inspect merged parameters, auth, and response schemas (or `helpers.meta()` to verify the resolved `specPath`).
 
 Four built-in MCP prompts (`sync-frontend-api`, `audit-error-contracts`, `review-breaking-changes`, and `generate-test-fixtures`) provide step-by-step agent workflows.
 
@@ -123,8 +133,9 @@ Four built-in MCP prompts (`sync-frontend-api`, `audit-error-contracts`, `review
 ## Development & Verification
 
 ```sh
-bun test                     # Run engine unit tests and InMemoryTransport MCP contract tests
+bun install                  # Install dependencies from bun.lock
 bun run typecheck            # Run TypeScript strict type checking (tsc --noEmit)
+bun test                     # Run engine unit tests and InMemoryTransport MCP contract tests
 bun run build                # Emit npm JavaScript and type declarations to dist/
 bun run compile:all          # Build standalone binaries into release/
 sh scripts/verify-package.sh # Pack, install, typecheck a TypeScript consumer, and smoke-test stdio
