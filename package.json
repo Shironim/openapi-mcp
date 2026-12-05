@@ -1,6 +1,6 @@
 {
   "name": "@dimassetoid/openapi-mcp",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "description": "Local Code Mode MCP server and reusable OpenAPI engine for AI coding agents",
   "publishConfig": {
     "access": "public"
