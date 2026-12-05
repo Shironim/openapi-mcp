@@ -1,4 +1,5 @@
 import { isRecord } from './json.js';
+import { extractSecuritySchemeNames, extractSpecMetadata, isErrorStatusCode } from './openapi-utils.js';
 import { escapeJsonPointer, type SourceLocation } from './source-map.js';
 
 export const HTTP_METHODS = [
@@ -86,23 +87,6 @@ export function searchEndpoints(entries: EndpointSummaryItem[], filters: Endpoin
   return { endpoints, totalMatches };
 }
 
-function extractSecuritySchemes(securityField: unknown): string[] | undefined {
-  if (!Array.isArray(securityField)) return undefined;
-  const schemes = new Set<string>();
-  for (const requirement of securityField) {
-    if (!isRecord(requirement)) continue;
-    for (const schemeName of Object.keys(requirement)) {
-      if (schemeName.trim()) schemes.add(schemeName);
-    }
-  }
-  return [...schemes].sort();
-}
-
-function isErrorStatusCode(code: string): boolean {
-  const normalized = code.trim().toLowerCase();
-  return /^[45](?:\d{2}|xx)$/.test(normalized);
-}
-
 function extractSummary(operation: Record<string, unknown>): string {
   if (typeof operation.summary === 'string' && operation.summary.trim()) {
     return operation.summary.trim().replace(/\s+/g, ' ');
@@ -128,18 +112,10 @@ export function buildEndpointIndex(
   specPath?: string,
   sourceLocations?: Readonly<Record<string, SourceLocation>>
 ): EndpointIndex {
-  const info = isRecord(spec.info) ? spec.info : {};
-  const title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled API';
-  const version = typeof info.version === 'string' && info.version.trim() ? info.version.trim() : 'unknown';
-  const openapiVersion =
-    typeof spec.openapi === 'string'
-      ? spec.openapi
-      : typeof spec.swagger === 'string'
-        ? spec.swagger
-        : 'unknown';
+  const { title, version, openapiVersion } = extractSpecMetadata(spec);
 
   const pathsObj = isRecord(spec.paths) ? spec.paths : {};
-  const globalSecurity = extractSecuritySchemes(spec.security);
+  const globalSecurity = extractSecuritySchemeNames(spec.security);
   const endpoints: EndpointSummaryItem[] = [];
   const endpointsMissingErrorContracts: string[] = [];
   const allTags = new Set<string>();
@@ -185,7 +161,7 @@ export function buildEndpointIndex(
           : undefined;
 
       const deprecated = operation.deprecated === true;
-      const opSecurity = extractSecuritySchemes(operation.security);
+      const opSecurity = extractSecuritySchemeNames(operation.security);
       const effectiveSecurity = opSecurity !== undefined ? opSecurity : globalSecurity;
       const includeSecurity =
         effectiveSecurity !== undefined && (effectiveSecurity.length > 0 || (opSecurity !== undefined && (globalSecurity?.length ?? 0) > 0));

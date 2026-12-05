@@ -1,4 +1,5 @@
 import { isRecord } from './json.js';
+import { mergeOperationParameters } from './openapi-utils.js';
 import { escapeJsonPointer, type SourceLocation } from './source-map.js';
 
 export interface ExampleGeneratorOptions {
@@ -200,17 +201,7 @@ export function getMergedOperation(
   const operation = pathItem && isRecord(pathItem[lowerMethod]) ? pathItem[lowerMethod] : undefined;
   if (!pathItem || !operation) return null;
 
-  const mergedParams = new Map<string, unknown>();
-  const addParams = (list: unknown) => {
-    if (!Array.isArray(list)) return;
-    for (const param of list) {
-      if (isRecord(param) && typeof param.name === 'string' && typeof param.in === 'string') {
-        mergedParams.set(`${param.in}:${param.name}`, param);
-      }
-    }
-  };
-  addParams(pathItem.parameters);
-  addParams(operation.parameters);
+  const mergedParams = mergeOperationParameters(pathItem, operation);
 
   const effectiveSecurity = Array.isArray(operation.security)
     ? operation.security

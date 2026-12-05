@@ -11,9 +11,18 @@ const GUEST_MEMORY_BYTES = 64 * 1024 * 1024;
 const GUEST_STACK_BYTES = 512 * 1024;
 const QuickJS = await newQuickJSWASMModuleFromVariant(import('@jitl/quickjs-singlefile-cjs-release-sync'));
 
+export interface SandboxSpecMeta {
+  specPath: string;
+  rootDir: string;
+  title: string;
+  version: string;
+  openapiVersion: string;
+}
+
 export interface SandboxMetadata {
   sourceLocations?: Readonly<Record<string, unknown>>;
   schemaUsages?: Readonly<Record<string, unknown>>;
+  specMeta?: SandboxSpecMeta;
 }
 
 export interface SandboxQueryOptions {
@@ -180,11 +189,13 @@ const GUEST_HELPERS_SOURCE = `
     if (name === undefined) return usages;
     return usages[String(name)] ?? [];
   };
+  const metaHelper = () => __meta?.specMeta ?? null;
   Object.defineProperty(globalThis, "helpers", {
     value: Object.freeze({
       op: Object.freeze(getOp),
       example: Object.freeze(exampleHelper),
       schemaRefs: Object.freeze(schemaRefsHelper),
+      meta: Object.freeze(metaHelper),
     }),
     enumerable: true,
   });

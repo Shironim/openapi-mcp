@@ -1,5 +1,6 @@
 export {
   DEFAULT_SPEC_CANDIDATES,
+  assertWorkspaceRoot,
   clearSpecCache,
   deepFreeze,
   findOpenApiSpecFile,
@@ -10,6 +11,8 @@ export {
   type LoadOpenApiSpecOptions,
   type LoadedOpenApiSpec,
 } from './spec-loader.js';
+
+export { extractSpecMetadata, type SpecMetadataSummary } from './openapi-utils.js';
 
 export {
   HTTP_METHODS,
@@ -50,6 +53,7 @@ export {
   type SandboxMetadata,
   type SandboxQueryOptions,
   type SandboxQueryResult,
+  type SandboxSpecMeta,
 } from './query-sandbox.js';
 
 export {

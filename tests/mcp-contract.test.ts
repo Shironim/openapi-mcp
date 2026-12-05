@@ -4,6 +4,8 @@ import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
+import { ListRootsRequestSchema } from '@modelcontextprotocol/sdk/types.js';
+import { pathToFileURL } from 'node:url';
 import { clearSpecCache } from '../src/engine/index';
 import { createOpenApiMcpServer } from '../src/mcp/server';
 
@@ -165,37 +167,43 @@ describe('MCP Protocol Contract (InMemoryTransport)', () => {
     }
   });
 
-  it('registers openapi_query and openapi_diff with strict readOnly/non-destructive annotations and schemas', async () => {
+  it('registers openapi_query, openapi_diff, openapi_diagnostics, and openapi_inspect with strict readOnly/non-destructive annotations', async () => {
     const root = createFixtureProject();
     const { client, close } = await connectClientServer(root);
 
     try {
       const { tools } = await client.listTools();
-      expect(tools).toHaveLength(2);
-      expect(tools.map((t) => t.name)).toEqual(['openapi_query', 'openapi_diff']);
+      expect(tools).toHaveLength(4);
+      expect(tools.map((t) => t.name)).toEqual([
+        'openapi_query',
+        'openapi_diff',
+        'openapi_diagnostics',
+        'openapi_inspect',
+      ]);
+
+      for (const tool of tools) {
+        expect(tool.annotations).toEqual({
+          readOnlyHint: true,
+          destructiveHint: false,
+          idempotentHint: true,
+          openWorldHint: false,
+        });
+      }
 
       const queryTool = tools[0]!;
-      expect(queryTool.name).toBe('openapi_query');
-      expect(queryTool.annotations).toEqual({
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      });
-
       const props = queryTool.inputSchema.properties as Record<string, unknown>;
       expect(Object.keys(props).sort()).toEqual(['code', 'max_bytes', 'root', 'spec_path']);
       expect(queryTool.inputSchema.required).toEqual(['code']);
 
       const diffTool = tools[1]!;
-      expect(diffTool.annotations).toEqual({
-        readOnlyHint: true,
-        destructiveHint: false,
-        idempotentHint: true,
-        openWorldHint: false,
-      });
       const diffProps = diffTool.inputSchema.properties as Record<string, unknown>;
-      expect(Object.keys(diffProps).sort()).toEqual(['base_spec_path', 'max_bytes', 'root', 'target_spec_path']);
+      expect(Object.keys(diffProps).sort()).toEqual([
+        'base_spec_path',
+        'include_non_breaking',
+        'max_bytes',
+        'root',
+        'target_spec_path',
+      ]);
       expect((diffTool.inputSchema.required as string[]).sort()).toEqual(['base_spec_path', 'target_spec_path']);
     } finally {
       await close();
@@ -723,6 +731,198 @@ paths:
       expect(schemaJson.totalMatches).toBe(160);
       expect(schemaJson.schemas).toHaveLength(20);
       expect(schemaJson.nextUri).toContain('offset=20');
+    } finally {
+      await close();
+    }
+  });
+
+  it('supports ?root= on resources, openapi_diagnostics, openapi_inspect, and enforces parent workspace boundaries', async () => {
+    const parentRoot = mkdtempSync(join(tmpdir(), 'openapi-parent-'));
+    const outsideRoot = createFixtureProject();
+    tempDirs.push(parentRoot);
+    const serviceRoot = join(parentRoot, 'apps', 'orders');
+    mkdirSync(serviceRoot, { recursive: true });
+    writeFileSync(
+      join(serviceRoot, 'openapi.yml'),
+      `openapi: "3.1.0"
+info:
+  title: Orders Service
+  version: "1.2.0"
+components:
+  schemas:
+    Order:
+      type: object
+      properties:
+        id:
+          type: string
+paths:
+  /orders:
+    get:
+      tags: [Orders]
+      summary: List orders
+      responses:
+        "200":
+          description: OK
+          content:
+            application/json:
+              schema:
+                $ref: "#/components/schemas/Order"
+`
+    );
+
+    const { client, close } = await connectClientServer(parentRoot);
+    try {
+      const encodedSub = encodeURIComponent(serviceRoot);
+      const catalogRes = await client.readResource({ uri: `openapi://specs/catalog?root=${encodedSub}` });
+      expect(JSON.parse((catalogRes.contents[0] as { text: string }).text).specPaths).toEqual(['openapi.yml']);
+
+      const indexRes = await client.readResource({ uri: `openapi://endpoints/index?root=${encodedSub}` });
+      expect(JSON.parse((indexRes.contents[0] as { text: string }).text).title).toBe('Orders Service');
+
+      const diagRes = await client.readResource({ uri: `openapi://spec/diagnostics?root=${encodedSub}` });
+      expect(JSON.parse((diagRes.contents[0] as { text: string }).text).issues.some((i: { code: string }) => i.code === 'MISSING_ERROR_CONTRACT')).toBe(true);
+
+      await expect(
+        client.readResource({ uri: `openapi://specs/catalog?root=${encodeURIComponent(outsideRoot)}` })
+      ).rejects.toThrow(/PATH_TRAVERSAL_DENIED/);
+
+      const diagTool = await client.callTool({
+        name: 'openapi_diagnostics',
+        arguments: { root: serviceRoot },
+      });
+      expect(diagTool.isError).toBeFalsy();
+      expect(JSON.parse(extractToolText(diagTool)).issues.some((i: { code: string }) => i.code === 'MISSING_ERROR_CONTRACT')).toBe(true);
+
+      const inspectCatalog = await client.callTool({
+        name: 'openapi_inspect',
+        arguments: { target: 'catalog', root: parentRoot },
+      });
+      expect(JSON.parse(extractToolText(inspectCatalog)).specPaths).toEqual(['apps/orders/openapi.yml']);
+
+      const inspectEndpoints = await client.callTool({
+        name: 'openapi_inspect',
+        arguments: { target: 'endpoints', root: serviceRoot, q: 'orders' },
+      });
+      expect(JSON.parse(extractToolText(inspectEndpoints)).totalMatches).toBe(1);
+
+      const inspectSchemas = await client.callTool({
+        name: 'openapi_inspect',
+        arguments: { target: 'schemas', root: serviceRoot, unusedOnly: false },
+      });
+      expect(JSON.parse(extractToolText(inspectSchemas)).schemas[0]?.name).toBe('Order');
+
+      const blockedTool = await client.callTool({
+        name: 'openapi_diagnostics',
+        arguments: { root: outsideRoot },
+      });
+      expect(blockedTool.isError).toBe(true);
+      expect(extractToolText(blockedTool)).toContain('PATH_TRAVERSAL_DENIED');
+
+      // Non-breaking specPath surfacing via helpers.meta() and second content block
+      const metaQuery = await client.callTool({
+        name: 'openapi_query',
+        arguments: { root: serviceRoot, code: 'helpers.meta()' },
+      });
+      expect(metaQuery.isError).toBeFalsy();
+      expect(JSON.parse(extractToolText(metaQuery)).specPath).toBe('openapi.yml');
+      expect((metaQuery.content as Array<{ text: string }>)[1]?.text).toContain('Resolved spec: openapi.yml');
+    } finally {
+      await close();
+    }
+  });
+
+  it('auto-binds workspace root via MCP roots/list when --root is not pinned', async () => {
+    const repoA = createFixtureProject();
+    const repoB = mkdtempSync(join(tmpdir(), 'openapi-roots-b-'));
+    tempDirs.push(repoB);
+    writeFileSync(
+      join(repoB, 'openapi.yml'),
+      `openapi: "3.1.0"
+info:
+  title: Repo B API
+  version: "2.0.0"
+paths:
+  /ping:
+    get:
+      responses:
+        "200":
+          description: Pong
+`
+    );
+
+    let activeRoot = repoA;
+    const server = createOpenApiMcpServer();
+    const client = new Client(
+      { name: 'roots-test-client', version: '1.0.0' },
+      { capabilities: { roots: { listChanged: true } } }
+    );
+    client.setRequestHandler(ListRootsRequestSchema, async () => ({
+      roots: [{ uri: pathToFileURL(activeRoot).href, name: 'active' }],
+    }));
+
+    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
+    await Promise.all([server.connect(serverTransport), client.connect(clientTransport)]);
+
+    try {
+      const idxA = await client.readResource({ uri: 'openapi://endpoints/index' });
+      expect(JSON.parse((idxA.contents[0] as { text: string }).text).title).toBe('Checkout API');
+
+      activeRoot = repoB;
+      await client.sendRootsListChanged();
+
+      const idxB = await client.readResource({ uri: 'openapi://endpoints/index' });
+      expect(JSON.parse((idxB.contents[0] as { text: string }).text).title).toBe('Repo B API');
+    } finally {
+      await Promise.allSettled([client.close(), server.close()]);
+    }
+  });
+
+  it('compacts non-breaking diff noise gracefully under default max_bytes while preserving all breaking changes', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openapi-diff-compact-'));
+    tempDirs.push(root);
+    const basePaths: Record<string, unknown> = {
+      '/removed-endpoint': { get: { responses: { '200': { description: 'OK' } } } },
+    };
+    const targetPaths: Record<string, unknown> = {};
+    for (let i = 0; i < 180; i++) {
+      targetPaths[`/v2/feature-${i}/with-a-reasonably-descriptive-route-name`] = {
+        get: { responses: { '200': { description: 'OK' } } },
+      };
+    }
+
+    writeFileSync(
+      join(root, 'base.json'),
+      JSON.stringify({ openapi: '3.1.0', info: { title: 'API', version: '1.0' }, paths: basePaths })
+    );
+    writeFileSync(
+      join(root, 'target.json'),
+      JSON.stringify({ openapi: '3.1.0', info: { title: 'API', version: '2.0' }, paths: targetPaths })
+    );
+
+    const { client, close } = await connectClientServer(root);
+    try {
+      const diffRes = await client.callTool({
+        name: 'openapi_diff',
+        arguments: { base_spec_path: 'base.json', target_spec_path: 'target.json' },
+      });
+      expect(diffRes.isError).toBeFalsy();
+      const payload = JSON.parse(extractToolText(diffRes));
+      expect(payload.hasBreakingChanges).toBe(true);
+      expect(payload.nonBreakingTruncatedByBudget).toBe(true);
+      expect(payload.breaking).toHaveLength(1);
+      expect(payload.breaking[0]?.code).toBe('ENDPOINT_REMOVED');
+      expect(payload.nonBreaking).toEqual([]);
+      expect(payload.nonBreakingSummary.ENDPOINT_ADDED).toBe(180);
+
+      // Explicit breaking-only mode
+      const breakingOnlyRes = await client.callTool({
+        name: 'openapi_diff',
+        arguments: { base_spec_path: 'base.json', target_spec_path: 'target.json', include_non_breaking: false },
+      });
+      expect(breakingOnlyRes.isError).toBeFalsy();
+      const breakingOnly = JSON.parse(extractToolText(breakingOnlyRes));
+      expect(breakingOnly.nonBreakingOmitted).toBe(true);
+      expect(breakingOnly.breaking).toHaveLength(1);
     } finally {
       await close();
     }

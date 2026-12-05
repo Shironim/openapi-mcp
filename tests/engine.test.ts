@@ -764,6 +764,21 @@ components:
       metadata: { sourceLocations: loaded.sourceLocations, schemaUsages: loaded.schemaUsages },
     }).value as any;
     expect(refsRes).toEqual([{ method: 'GET', path: '/orders/{orderId}', section: 'response:200' }]);
+
+    const metaRes = runSandboxQuery(loaded.spec, 'helpers.meta()', {
+      metadata: {
+        sourceLocations: loaded.sourceLocations,
+        schemaUsages: loaded.schemaUsages,
+        specMeta: { specPath: 'openapi.yml', rootDir: '/repo', title: 'Test', version: '1.0.0', openapiVersion: '3.1.0' },
+      },
+    }).value as any;
+    expect(metaRes).toEqual({
+      specPath: 'openapi.yml',
+      rootDir: '/repo',
+      title: 'Test',
+      version: '1.0.0',
+      openapiVersion: '3.1.0',
+    });
   });
 
   it('diagnoses multiple contract issues in one pass without failing on the first broken $ref', () => {
@@ -959,5 +974,134 @@ paths:
     const manyReport = diagnoseOpenApiSpec({ rootDir: root, specPath: 'many.json' });
     expect(manyReport.valid).toBe(false);
     expect(manyReport.issues.some((i) => i.code === 'REF_PARSE_ERROR' && i.message.includes('SPEC_LIMIT'))).toBe(true);
+  });
+
+  it('resolves external $ref parameters/responses in diagnostics and checks 401/403 auth coverage without public false positives', () => {
+    const { root, write } = createWorkspace();
+    write(
+      'params.yml',
+      `OrderId:
+  name: orderId
+  in: path
+  required: true
+  schema:
+    type: string
+`
+    );
+    write(
+      'responses.yml',
+      `ValidationError:
+  description: Validation error
+  content:
+    application/json:
+      schema:
+        type: object
+        properties:
+          message:
+            type: string
+`
+    );
+    write(
+      'openapi.yml',
+      `openapi: "3.1.0"
+info:
+  title: Multi-file Diagnostics
+  version: "1.0.0"
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+security:
+  - bearerAuth: []
+paths:
+  /orders/{orderId}:
+    parameters:
+      - $ref: "./params.yml#/OrderId"
+    get:
+      responses:
+        "200":
+          description: OK
+        "422":
+          $ref: "./responses.yml#/ValidationError"
+  /public-health:
+    get:
+      security: []
+      responses:
+        "200":
+          description: OK
+        "500":
+          description: Fail
+          content:
+            application/json:
+              schema:
+                type: object
+  /admin/audit:
+    get:
+      responses:
+        "200":
+          description: OK
+        "401":
+          description: Unauthorized
+          content:
+            application/json:
+              schema:
+                type: object
+`
+    );
+
+    const report = diagnoseOpenApiSpec({ rootDir: root });
+    expect(report.valid).toBe(true);
+    const codes = report.issues.map((i) => i.code);
+    expect(codes).not.toContain('UNDECLARED_PATH_PARAMETER');
+    expect(codes).not.toContain('ERROR_RESPONSE_MISSING_SCHEMA');
+    const authIssues = report.issues.filter((i) => i.code === 'AUTH_ENDPOINT_MISSING_401_403');
+    expect(authIssues).toHaveLength(1);
+    expect(authIssues[0]?.severity).toBe('info');
+    expect(authIssues[0]?.pointer).toBe('/paths/~1orders~1{orderId}/get');
+  });
+
+  it('never starves breaking changes when non-breaking changes exceed 250 in diffOpenApiSpecs', () => {
+    const basePaths: Record<string, unknown> = {};
+    const targetPaths: Record<string, unknown> = {};
+    for (let i = 0; i < 270; i++) {
+      basePaths[`/items/${i}`] = {
+        get: {
+          responses: {
+            '200': {
+              description: 'OK',
+              content: { 'application/json': { schema: { type: 'object', properties: { id: { type: 'string' } } } } },
+            },
+          },
+        },
+      };
+      targetPaths[`/items/${i}`] = {
+        get: {
+          responses: {
+            '200': {
+              description: 'OK',
+              content: {
+                'application/json': {
+                  schema: { type: 'object', properties: { id: { type: 'string' }, extra: { type: 'string' } } },
+                },
+              },
+            },
+          },
+        },
+      };
+    }
+    basePaths['/zz-removed'] = { get: { responses: { '200': { description: 'OK' } } } };
+
+    const report = diffOpenApiSpecs(
+      { openapi: '3.1.0', info: { title: 'A', version: '1' }, paths: basePaths },
+      { openapi: '3.1.0', info: { title: 'A', version: '2' }, paths: targetPaths }
+    );
+    expect(report.hasBreakingChanges).toBe(true);
+    expect(report.summary.breakingCount).toBe(1);
+    expect(report.summary.nonBreakingCount).toBe(270);
+    expect(report.summary.truncated).toBe(true);
+    expect(report.breaking).toHaveLength(1);
+    expect(report.breaking[0]?.code).toBe('ENDPOINT_REMOVED');
+    expect(report.breaking[0]?.endpoint).toBe('GET /zz-removed');
   });
 });

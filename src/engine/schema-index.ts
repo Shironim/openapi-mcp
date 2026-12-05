@@ -1,4 +1,5 @@
 import { isRecord } from './json.js';
+import { extractSpecMetadata } from './openapi-utils.js';
 import { escapeJsonPointer, type SourceLocation } from './source-map.js';
 
 const MAX_LISTED_PROPERTIES = 40;
@@ -94,15 +95,7 @@ export function buildSchemaIndex(
   sourceLocations?: Readonly<Record<string, SourceLocation>>,
   schemaUsages?: Readonly<Record<string, readonly SchemaUsageRef[]>>
 ): SchemaIndex {
-  const info = isRecord(spec.info) ? spec.info : {};
-  const title = typeof info.title === 'string' && info.title.trim() ? info.title.trim() : 'Untitled API';
-  const version = typeof info.version === 'string' && info.version.trim() ? info.version.trim() : 'unknown';
-  const openapiVersion =
-    typeof spec.openapi === 'string'
-      ? spec.openapi
-      : typeof spec.swagger === 'string'
-        ? spec.swagger
-        : 'unknown';
+  const { title, version, openapiVersion } = extractSpecMetadata(spec);
 
   const components = isRecord(spec.components) ? spec.components : undefined;
   const schemasObj = isRecord(components?.schemas)

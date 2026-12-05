@@ -1,6 +1,7 @@
 import { dirname, relative } from 'node:path';
 import { HTTP_METHODS } from './index-builder.js';
 import { isRecord } from './json.js';
+import { extractSecuritySchemeNames, isErrorStatusCode } from './openapi-utils.js';
 import { escapeJsonPointer, parseDocumentWithLocations, type SourceLocation } from './source-map.js';
 import {
   MAX_SPEC_BYTES,
@@ -250,6 +251,46 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
   };
 
   checkSecurity(doc.security, '/security', locMap.get('/security'));
+  const globalSecurity = extractSecuritySchemeNames(doc.security);
+
+  const resolveRefObject = (candidate: unknown): Record<string, unknown> | undefined => {
+    let current: unknown = candidate;
+    let currentFile = entryPath;
+    let currentDoc: unknown = doc;
+    const seen = new Set<object>();
+
+    for (let depth = 0; depth < 8; depth++) {
+      if (!isRecord(current)) return undefined;
+      if (seen.has(current)) return undefined;
+      seen.add(current);
+      if (typeof current.$ref !== 'string') return current;
+
+      const ref = current.$ref.trim();
+      const hash = ref.indexOf('#');
+      const filePart = hash < 0 ? ref : ref.slice(0, hash);
+      const fragment = hash < 0 ? '' : ref.slice(hash + 1);
+
+      let nextDoc = currentDoc;
+      let nextFile = currentFile;
+      if (filePart) {
+        try {
+          nextFile = resolveSafeSpecPath(filePart, rootReal, dirname(currentFile), rootInput);
+          const loadedTarget = loadRawFile(nextFile);
+          if ('error' in loadedTarget) return undefined;
+          nextDoc = loadedTarget.value;
+        } catch {
+          return undefined;
+        }
+      }
+
+      const resolved = resolveJsonPointerSafe(nextDoc, fragment);
+      if (!resolved.ok) return undefined;
+      current = resolved.value;
+      currentFile = nextFile;
+      currentDoc = nextDoc;
+    }
+    return undefined;
+  };
 
   const seenOperationIds = new Map<string, string>();
   const pathsObj = isRecord(doc.paths) ? doc.paths : {};
@@ -259,19 +300,10 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
     const escapedPath = escapeJsonPointer(pathKey);
     const templateParams = extractPathTemplateParams(pathKey);
 
-    const resolveParamObject = (param: unknown): Record<string, unknown> | undefined => {
-      if (!isRecord(param)) return undefined;
-      if (typeof param.$ref === 'string' && param.$ref.startsWith('#')) {
-        const res = resolveJsonPointerSafe(doc, param.$ref.slice(1));
-        return res.ok && isRecord(res.value) ? res.value : undefined;
-      }
-      return param;
-    };
-
     const pathLevelPathParams = new Set<string>();
     if (Array.isArray(pathItem.parameters)) {
       for (const rawParam of pathItem.parameters) {
-        const param = resolveParamObject(rawParam);
+        const param = resolveRefObject(rawParam);
         if (param && param.in === 'path' && typeof param.name === 'string') {
           pathLevelPathParams.add(param.name);
         }
@@ -305,7 +337,7 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
         const declared = new Set(pathLevelPathParams);
         if (Array.isArray(op.parameters)) {
           for (const rawParam of op.parameters) {
-            const param = resolveParamObject(rawParam);
+            const param = resolveRefObject(rawParam);
             if (param && param.in === 'path' && typeof param.name === 'string') {
               declared.add(param.name);
             }
@@ -325,9 +357,22 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
       }
 
       checkSecurity(op.security, `${opPointer}/security`, opLoc);
+      const opSecurity = extractSecuritySchemeNames(op.security);
+      const effectiveSecurity = opSecurity !== undefined ? opSecurity : globalSecurity;
+      const requiresAuth = effectiveSecurity !== undefined && effectiveSecurity.length > 0;
 
       const responses = isRecord(op.responses) ? op.responses : {};
-      const errorCodes = Object.keys(responses).filter((c) => /^[45](?:\d{2}|xx)$/i.test(c.trim()));
+      const responseCodes = Object.keys(responses);
+      const errorCodes = responseCodes.filter(isErrorStatusCode);
+      if (requiresAuth && !responseCodes.some((c) => /^(?:401|403|4xx)$/i.test(c.trim()))) {
+        pushIssue({
+          severity: 'info',
+          code: 'AUTH_ENDPOINT_MISSING_401_403',
+          message: `Protected operation ${opLabel} declares security (${effectiveSecurity.join(', ')}) without a 401/403 response.`,
+          pointer: opPointer,
+          ...(opLoc ? { location: opLoc } : {}),
+        });
+      }
       if (errorCodes.length === 0) {
         pushIssue({
           severity: 'warning',
@@ -338,12 +383,8 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
         });
       } else {
         for (const code of errorCodes) {
-          let resp = responses[code];
-          if (isRecord(resp) && typeof resp.$ref === 'string' && resp.$ref.startsWith('#')) {
-            const resolvedResp = resolveJsonPointerSafe(doc, resp.$ref.slice(1));
-            if (resolvedResp.ok) resp = resolvedResp.value;
-          }
-          if (!isRecord(resp)) continue;
+          const resp = resolveRefObject(responses[code]);
+          if (!resp) continue;
           const content = isRecord(resp.content) ? resp.content : undefined;
           const hasSchema =
             (content && Object.values(content).some((m) => isRecord(m) && (isRecord(m.schema) || typeof m.schema === 'boolean'))) ||

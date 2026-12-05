@@ -1,5 +1,6 @@
 import { HTTP_METHODS } from './index-builder.js';
 import { isRecord } from './json.js';
+import { mergeOperationParameters } from './openapi-utils.js';
 
 export type DiffClassification = 'breaking' | 'non_breaking';
 
@@ -27,7 +28,7 @@ export interface SpecDiffReport {
   nonBreaking: SpecDiffChange[];
 }
 
-const MAX_DIFF_CHANGES = 250;
+const MAX_DIFF_CHANGES_PER_BUCKET = 250;
 const MAX_SCHEMA_DIFF_DEPTH = 6;
 
 function normalizeType(schema: unknown): string {
@@ -71,24 +72,10 @@ function mergeObjectShape(schema: unknown, depth = 0): {
   return { properties, required };
 }
 
-function collectMergedParams(pathItem: Record<string, unknown>, op: Record<string, unknown>): Map<string, Record<string, unknown>> {
-  const map = new Map<string, Record<string, unknown>>();
-  const add = (list: unknown) => {
-    if (!Array.isArray(list)) return;
-    for (const item of list) {
-      if (isRecord(item) && typeof item.name === 'string' && typeof item.in === 'string') {
-        map.set(`${item.in}:${item.name}`, item);
-      }
-    }
-  };
-  add(pathItem.parameters);
-  add(op.parameters);
-  return map;
-}
-
 /**
  * Semantically compares two resolved OpenAPI specifications and classifies changes into
  * `breaking` vs `nonBreaking` using O(E + P + F) indexed lookups.
+ * Caps `breaking` and `nonBreaking` independently so non-breaking volume never starves breaking detections.
  */
 export function diffOpenApiSpecs(
   baseSpec: Record<string, unknown>,
@@ -97,17 +84,28 @@ export function diffOpenApiSpecs(
 ): SpecDiffReport {
   const breaking: SpecDiffChange[] = [];
   const nonBreaking: SpecDiffChange[] = [];
+  let totalBreaking = 0;
+  let totalNonBreaking = 0;
   let addedEndpoints = 0;
   let removedEndpoints = 0;
   let truncated = false;
 
   const record = (change: SpecDiffChange) => {
-    if (breaking.length + nonBreaking.length >= MAX_DIFF_CHANGES) {
-      truncated = true;
+    if (change.classification === 'breaking') {
+      totalBreaking++;
+      if (breaking.length < MAX_DIFF_CHANGES_PER_BUCKET) {
+        breaking.push(change);
+      } else {
+        truncated = true;
+      }
       return;
     }
-    if (change.classification === 'breaking') breaking.push(change);
-    else nonBreaking.push(change);
+    totalNonBreaking++;
+    if (nonBreaking.length < MAX_DIFF_CHANGES_PER_BUCKET) {
+      nonBreaking.push(change);
+    } else {
+      truncated = true;
+    }
   };
 
   function diffSchemas(
@@ -276,8 +274,8 @@ export function diffOpenApiSpecs(
     }
 
     // Parameters
-    const baseParams = collectMergedParams(baseEntry.pathItem, baseEntry.op);
-    const targetParams = collectMergedParams(targetEntry.pathItem, targetEntry.op);
+    const baseParams = mergeOperationParameters(baseEntry.pathItem, baseEntry.op);
+    const targetParams = mergeOperationParameters(targetEntry.pathItem, targetEntry.op);
 
     for (const [key, baseParam] of baseParams) {
       const targetParam = targetParams.get(key);
@@ -429,13 +427,13 @@ export function diffOpenApiSpecs(
   return {
     ...(labels?.base ? { baseSpec: labels.base } : {}),
     ...(labels?.target ? { targetSpec: labels.target } : {}),
-    hasBreakingChanges: breaking.length > 0,
+    hasBreakingChanges: totalBreaking > 0,
     summary: {
-      breakingCount: breaking.length,
-      nonBreakingCount: nonBreaking.length,
+      breakingCount: totalBreaking,
+      nonBreakingCount: totalNonBreaking,
       addedEndpoints,
       removedEndpoints,
-      totalChanges: breaking.length + nonBreaking.length,
+      totalChanges: totalBreaking + totalNonBreaking,
       truncated,
     },
     breaking,
