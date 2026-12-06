@@ -19,7 +19,7 @@ irm https://raw.githubusercontent.com/Shironim/openapi-mcp/master/scripts/instal
 ```
 
 Optional environment variables supported by both installers:
-- `OPENAPI_MCP_VERSION` — Install a specific release tag (for example `v0.1.0`; defaults to latest).
+- `OPENAPI_MCP_VERSION` — Install a specific release tag (for example `v0.2.0`; defaults to latest).
 - `OPENAPI_MCP_INSTALL_DIR` — Override the target installation directory.
 - `OPENAPI_MCP_REPO` — Override the GitHub repository slug (defaults to `Shironim/openapi-mcp`).
 
@@ -39,9 +39,11 @@ You can also run without a global install via `npx @dimassetoid/openapi-mcp serv
 
 ---
 
-## MCP Client Configuration
+## MCP Client Configuration (4 Supported Harnesses)
 
-Add `openapi-mcp` to `.mcp.json` or your MCP client configuration:
+Only **Antigravity**, **Claude Code**, **Codex**, and **OpenCode** are supported:
+
+**Antigravity** (`~/.gemini/config/mcp_config.json` / `~/.gemini/antigravity/mcp_config.json` / `~/.gemini/antigravity-cli/mcp_config.json`) & **Claude Code** (`.mcp.json`):
 
 ```json
 {
@@ -49,6 +51,27 @@ Add `openapi-mcp` to `.mcp.json` or your MCP client configuration:
     "openapi-mcp": {
       "command": "openapi-mcp",
       "args": ["serve"]
+    }
+  }
+}
+```
+
+**Codex** (`.codex/config.toml`):
+
+```toml
+[mcp_servers.openapi-mcp]
+command = "openapi-mcp"
+args = ["serve"]
+```
+
+**OpenCode** (`opencode.json`):
+
+```json
+{
+  "mcp": {
+    "openapi-mcp": {
+      "type": "local",
+      "command": ["openapi-mcp", "serve"]
     }
   }
 }
@@ -108,11 +131,13 @@ openapi-mcp <command> [options]
 | `openapi-mcp serve [--root <dir>] [--spec <path>]` | Start the MCP server over `stdio` |
 | `openapi-mcp check [--root <dir>] [--spec <path>] [--strict] [--json]` | Validate an OpenAPI spec and report contract issues (exits `1` on errors, or warnings with `--strict`) |
 | `openapi-mcp diff <base> <target> [--root <dir>] [--fail-on-breaking] [--json]` | Compare two local specs for breaking changes (exits `1` on breaking changes with `--fail-on-breaking`) |
+| `openapi-mcp stats [--root <dir>] [--days <N>] [--json]` | Summarize persisted MCP telemetry and context savings from `.openapi-mcp/` or `OPENAPI_MCP_LOG_PATH` |
+| `openapi-mcp update [version] [--check] [--json]` | Self-update `openapi-mcp` (`standalone` binary, `bun-global`, or `npm-global`) or check release availability |
 | `openapi-mcp` (piped stdin) | Auto-start the MCP server over `stdio` |
 | `openapi-mcp -h \| --help` | Show help message (written to `stderr`) |
 | `openapi-mcp -v \| --version` | Show version number (written to `stderr`) |
 
-Startup/shutdown logs, `--help`, and `--version` are written to `stderr`, keeping `stdout` clean for MCP JSON-RPC frames (`serve`) and machine-readable reports (`check`, `diff`).
+Startup/shutdown logs, `--help`, and `--version` are written to `stderr`, keeping `stdout` clean for MCP JSON-RPC frames (`serve`) and command outputs/JSON reports (`check`, `diff`, `stats`, `update`).
 
 ---
 
@@ -124,7 +149,7 @@ Copy [skills/use-openapi-mcp/SKILL.md](../../skills/use-openapi-mcp/SKILL.md) in
 
 1. **Select a spec:** In a monorepo, read `openapi://specs/catalog` (optionally `?root=...`) or call `openapi_inspect({ target: "catalog", root })` and pass the chosen `spec_path` to subsequent calls.
 2. **Locate an operation:** Read `openapi://endpoints/index`, query `openapi://endpoints/search?q=orders&limit=20`, or call `openapi_inspect({ target: "endpoints", q: "orders", limit: 20 })`.
-3. **Inspect the contract:** Call `openapi_query` with `helpers.op('POST', '/orders')` or `helpers.example('POST', '/orders', '422')` to inspect merged parameters, auth, and response schemas (or `helpers.meta()` to verify the resolved `specPath`).
+3. **Inspect the contract:** Expand a single subtree lazily via `openapi_inspect({ pointer: "/paths/~1orders/post" })` or call `openapi_query` with `helpers.op('POST', '/orders')` / `helpers.example('POST', '/orders', '422')` to inspect merged parameters, auth, and response schemas.
 
 Four built-in MCP prompts (`sync-frontend-api`, `audit-error-contracts`, `review-breaking-changes`, and `generate-test-fixtures`) provide step-by-step agent workflows.
 

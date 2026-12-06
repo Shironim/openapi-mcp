@@ -14,6 +14,7 @@ Reads workspace-relative OpenAPI entry filenames (`openapi.yml`, `openapi.yaml`,
 
 ## Endpoint Index & Search (`openapi://endpoints/index`, `openapi://endpoints/search`)
 
+- **Lazy vs. Eager Resolution:** Prefer `openapi_inspect({ target: "endpoints" })` and `openapi_inspect({ pointer: "/paths/~1users/get" })` ([lazy-expander.ts](../../src/engine/lazy-expander.ts)) on large specs for $O(\text{endpoints})$ shallow indexing and on-demand single-subtree `$ref` expansion; `openapi://endpoints/*` resources load and validate the full `$ref`-expanded spec snapshot.
 - **Fields returned:** `title`, `version`, `openapiVersion`, `specPath`, `totalEndpoints`, `tags`, `endpointsWithErrorContracts`, `endpointsMissingErrorContracts`, `lines`, and `endpoints[]` (each with `method`, `path`, `operationId`, `summary`, `tags`, `deprecated`, effective `security`, `statusCodes`, `errorStatusCodes`, `errorBodies`, `sourceLocation`, and `line`).
 - **Context-safe soft cap:** Full `openapi://endpoints/index` enforces a **64 KiB** soft limit and directs agents to `openapi://endpoints/search?limit=20` when exceeded.
 - **Search template:** `openapi://endpoints/search{?q,tag,method,pathPrefix,operationId,missingErrorContracts,offset,limit,root,spec_path}` (also exposed via `openapi_inspect` with `target: "endpoints"`) supports case-insensitive substring matching (`q`), exact `tag`/`method`/`operationId`, `pathPrefix`, boolean `missingErrorContracts`, and `nextUri` pagination (`limit` 1–100, default 20).

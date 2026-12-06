@@ -12,7 +12,7 @@
 ## Key Capabilities
 
 - **Monorepo & Dynamic Root Discovery (`openapi://specs/catalog`, `openapi_inspect`)** — Scans workspaces for OpenAPI entry files while skipping symlinks, unreadable directories (`EACCES`/`EPERM`), and build or dependency folders (`node_modules`, `vendor`, `dist`, `.git`, etc.). Supports MCP `roots/list` auto-binding (when `--root` is not pinned) plus per-request `?root=`/`root` overrides.
-- **Indexed Endpoints & Paginated Search (`openapi://endpoints/index`, `openapi://endpoints/search`, `openapi_inspect`)** — Summarizes HTTP methods, paths, `2xx`/`4xx`/`5xx` status codes, error bodies, auth schemes, deprecation flags, and `{ file, line }` source locations, soft-capped at `64 KiB`.
+- **Indexed Endpoints & Lazy Subtree Expansion (`openapi_inspect`, `openapi://endpoints/index`, `openapi://endpoints/search`)** — Summarizes HTTP methods, paths, `2xx`/`4xx`/`5xx` status codes, error bodies, auth schemes, deprecation flags, and `{ file, line }` source locations (`openapi_inspect({ target: "endpoints" })` uses $O(\text{endpoints})$ lazy loading via `buildRawEndpointSummary`, while `openapi://endpoints/*` loads the full `$ref`-validated snapshot), plus lazy single-subtree `$ref` expansion via `openapi_inspect({ pointer: "/paths/~1users/get" })`.
 - **Schema Index & Reverse References (`openapi://schemas/index`, `openapi://schemas/search`, `openapi_inspect`)** — Lists `components.schemas` / `definitions` with required fields, properties, `unusedSchemas`, source locations, and reverse `usedBy` operation references.
 - **Single-Pass Contract Diagnostics (`openapi://spec/diagnostics`, `openapi_diagnostics`, `openapi-mcp check`)** — Reports broken `$ref`s, duplicate `operationId`s, undeclared path parameters (including external `$ref`s), unknown security schemes, missing error contracts, and protected operations missing `401`/`403` responses in one pass.
 - **Sandboxed Query Engine (`openapi_query`)** — Runs read-only JavaScript in QuickJS WASM against frozen `spec` and built-in `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`, `helpers.meta`).
@@ -59,9 +59,11 @@ bunx @dimassetoid/openapi-mcp serve
 
 ## Quick Start
 
-### MCP Client Setup
+### MCP Client Setup (4 Supported Harnesses)
 
-Add `openapi-mcp` to `.mcp.json` or your MCP client configuration. Omit `--root` to auto-bind via MCP `roots/list` (or pass `root` per call), or pin `--root` to enforce a strict workspace boundary:
+Only **Antigravity**, **Claude Code**, **Codex**, and **OpenCode** are supported. Omit `--root` to auto-bind via MCP `roots/list` (or pass `root` per call), or pin `--root` to enforce a workspace boundary:
+
+**Antigravity** (`~/.gemini/config/mcp_config.json` / `~/.gemini/antigravity/mcp_config.json` / `~/.gemini/antigravity-cli/mcp_config.json`) & **Claude Code** (`.mcp.json`):
 
 ```json
 {
@@ -72,6 +74,33 @@ Add `openapi-mcp` to `.mcp.json` or your MCP client configuration. Omit `--root`
     }
   }
 }
+```
+
+**Codex** (`.codex/config.toml`):
+
+```toml
+[mcp_servers.openapi-mcp]
+command = "openapi-mcp"
+args = ["serve"]
+```
+
+**OpenCode** (`opencode.json`):
+
+```json
+{
+  "mcp": {
+    "openapi-mcp": {
+      "type": "local",
+      "command": ["openapi-mcp", "serve"]
+    }
+  }
+}
+```
+
+Install the portable Agent Skill into `.agents/skills/use-openapi-mcp/SKILL.md` so all harnesses can discover it globally:
+
+```sh
+mkdir -p .agents/skills/use-openapi-mcp && cp skills/use-openapi-mcp/SKILL.md .agents/skills/use-openapi-mcp/SKILL.md
 ```
 
 Verify the installation and ask your agent:
@@ -88,6 +117,8 @@ openapi-mcp check --root /path/to/repo
 openapi-mcp serve [--root <dir>] [--spec <path>]
 openapi-mcp check --root . --spec openapi.yml --strict
 openapi-mcp diff openapi.yml openapi-v2.yml --fail-on-breaking
+openapi-mcp stats [--root <dir>] [--days <N>] [--json]
+openapi-mcp update [version] [--check] [--json]
 ```
 
 See [Getting Started & CLI Reference](docs/feature/getting-started.md#cli-reference) for the full option table (`--json`, `-h`/`--help`, `-v`/`--version`) and monorepo setup.

@@ -31,7 +31,7 @@ Inside the QuickJS guest runtime, a frozen `helpers` global is exposed alongside
 ## `openapi_diagnostics` & `openapi_inspect`
 
 - `openapi_diagnostics({ root?, spec_path?, max_bytes? })`: Runs `diagnoseOpenApiSpec` directly as an MCP tool, supporting explicit `root` overrides (within `--root` when pinned) for clients that do not expose resource templates.
-- `openapi_inspect({ target?, root?, spec_path?, q?, tag?, method?, pathPrefix?, operationId?, missingErrorContracts?, usedByPath?, unusedOnly?, offset?, limit?, max_bytes? })`: Discovers workspace specs (`target: "catalog"`) or queries endpoint/schema indexes (`target: "endpoints"` [default] or `"schemas"`, `limit` `1–100`, default `20` when paginated). When an unfiltered index exceeds `max_bytes`, it automatically falls back to a paginated slice (`limit: 20`).
+- `openapi_inspect({ target?, root?, spec_path?, q?, tag?, method?, pathPrefix?, operationId?, missingErrorContracts?, usedByPath?, unusedOnly?, pointer?, offset?, limit?, max_bytes? })`: Discovers workspace specs (`target: "catalog"`), queries endpoint (`target: "endpoints"`, $O(\text{endpoints})$ lazy load) or schema (`target: "schemas"`) indexes (`limit` `1–100`, default `20` when paginated), or lazily resolves a single JSON Pointer subtree (`pointer`, e.g. `"/paths/~1users/get"` or `"/components/schemas/Order"`, invalid when combined with `target: "catalog"`). When an unfiltered index exceeds `max_bytes`, it automatically falls back to a paginated slice (`limit: 20`).
 
 ---
 

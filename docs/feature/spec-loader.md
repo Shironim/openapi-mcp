@@ -25,9 +25,10 @@ During `$ref` expansion, before inlining removes reference boundaries, the loade
 
 ## Caching & Resource Limits
 
-The loader caches up to eight entry specifications keyed by workspace root and canonical entry path (`${root}\0${entry}`). On a cache hit, an `O(F)` `statSync` check compares `mtimeMs`, `ctimeMs`, and `size` across all dependencies before falling back to a full read and SHA-256 verification. Deleted `$ref` files and retargeted symlinks invalidate stale cache entries automatically.
+The loader caches resolved entry specifications keyed by workspace root and canonical entry path (`${root}\0${entry}`), while `loadRawOpenApiDocument` ([lazy-expander.ts](../../src/engine/lazy-expander.ts)) caches raw parsed documents for $O(\text{endpoints})$ shallow indexing (`buildRawEndpointSummary`) and single-pointer lazy `$ref` expansion (`expandPointerSubtree`, 64-entry subtree cache). On a cache hit, an `O(F)` `statSync` check compares `mtimeMs`, `ctimeMs`, and `size` across all dependencies before falling back to a full read and SHA-256 verification. Deleted `$ref` files and retargeted symlinks invalidate stale cache entries automatically.
 
-Safety limits enforced during loading:
-- **Source files:** max 128 files, max 8 MiB cumulative input
-- **Expansion:** max 250,000 node visits, max depth 128, max 8 MiB serialized snapshot
+Safety limits enforced during loading (default / bounded environment overrides via `resolveSpecLimits`):
+- **Source files:** max `128` files (`OPENAPI_MCP_MAX_SPEC_FILES`, `1..1024`), max `8 MiB` cumulative input (`OPENAPI_MCP_MAX_SPEC_BYTES`, `1 KiB..64 MiB`)
+- **Expansion & caching:** max `250,000` node visits (`OPENAPI_MCP_MAX_NODE_VISITS`, `1,000..2,000,000`), max depth `128`, max `8 MiB` serialized snapshot, max `8` cached specs (`OPENAPI_MCP_MAX_CACHED_SPECS`, `1..32`)
+- **Telemetry override:** `OPENAPI_MCP_LOG_PATH` overrides the default log path (`<workspaceRoot>/.openapi-mcp/openapi.log` when `.openapi-mcp/` exists, otherwise `~/.openapi-mcp/openapi.log`)
 - **Error codes:** `WORKSPACE_NOT_FOUND`, `INVALID_SPEC_PATH`, `SPEC_NOT_FOUND`, `SPEC_FILE_NOT_FOUND`, `REF_FILE_NOT_FOUND`, `INVALID_REF`, `REMOTE_REF_DENIED`, `PATH_TRAVERSAL_DENIED`, `SPEC_PARSE_ERROR`, `SPEC_CHANGED`, `SPEC_LIMIT`
