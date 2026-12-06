@@ -17,6 +17,8 @@ import {
   getOpenApiPrompt,
   type OpenApiMcpServerOptions,
 } from './mcp/server.js';
+import { runOpenApiMcpUpdate, type SelfUpdateOptions } from './cli/update.js';
+import { formatOpenApiStatsText, OpenApiTelemetry } from './telemetry/telemetry.js';
 
 export * from './engine/index.js';
 export {
@@ -49,13 +51,15 @@ function getHelpText(): string {
     '  serve                         Start the MCP server over stdio (default when stdin is piped)',
     '  check                         Validate an OpenAPI spec and report contract issues',
     '  diff <base> <target>          Compare two OpenAPI specs for breaking changes',
+    '  stats                         Show persisted MCP telemetry and context savings (--root, --days, --json)',
+    '  update [version]              Update openapi-mcp to latest (or specified) version (--check, --json)',
     '',
     'Options:',
     '  --root <dir>                  Workspace root directory (defaults to current directory)',
     '  --spec <path>                 Path to OpenAPI spec file (serve, check)',
     '  --strict                      Exit with code 1 if warnings are found (check)',
     '  --fail-on-breaking            Exit with code 1 if breaking changes are found (diff)',
-    '  --json                        Output results as JSON (check, diff)',
+    '  --json                        Output results as JSON (check, diff, stats, update)',
     '  -h, --help                    Show this help message',
     '  -v, --version                 Show version number',
     '',
@@ -110,12 +114,20 @@ export interface DiffCliOptions {
   json?: boolean;
 }
 
+export interface StatsCliOptions {
+  rootDir?: string;
+  days?: number;
+  json?: boolean;
+}
+
 export type ParsedCliCommand =
   | { action: 'help'; options: OpenApiMcpServerOptions }
   | { action: 'version'; options: OpenApiMcpServerOptions }
   | { action: 'serve'; options: OpenApiMcpServerOptions }
   | { action: 'check'; options: CheckCliOptions }
-  | { action: 'diff'; options: DiffCliOptions };
+  | { action: 'diff'; options: DiffCliOptions }
+  | { action: 'stats'; options: StatsCliOptions }
+  | { action: 'update'; options: SelfUpdateOptions };
 
 export function parseCliArgs(argv: string[], isTTY: boolean): ParsedCliCommand {
   if (argv.length === 0) {
@@ -197,6 +209,59 @@ export function parseCliArgs(argv: string[], isTTY: boolean): ParsedCliCommand {
         json,
       },
     };
+  }
+
+  if (argv[0] === 'update') {
+    const updateOptions: SelfUpdateOptions = {};
+    for (let i = 1; i < argv.length; i++) {
+      const arg = argv[i]!;
+      if (arg === '--help' || arg === '-h') return { action: 'help', options: {} };
+      if (arg === '--check') {
+        updateOptions.check = true;
+        continue;
+      }
+      if (arg === '--json') {
+        updateOptions.json = true;
+        continue;
+      }
+      if (arg.startsWith('-')) {
+        throw new Error(`Unknown option for 'update': '${arg}'. Run 'openapi-mcp --help' for usage.`);
+      }
+      if (updateOptions.version) {
+        throw new Error(`Unexpected argument '${arg}' for 'update'. Expected at most one [version].`);
+      }
+      updateOptions.version = arg;
+    }
+    return { action: 'update', options: updateOptions };
+  }
+
+  if (argv[0] === 'stats') {
+    const statsOptions: StatsCliOptions = {};
+    for (let i = 1; i < argv.length; i++) {
+      const arg = argv[i]!;
+      if (arg === '--help' || arg === '-h') return { action: 'help', options: {} };
+      if (arg === '--json') {
+        statsOptions.json = true;
+        continue;
+      }
+      if (arg === '--days' || arg.startsWith('--days=')) {
+        const raw = arg === '--days' ? argv[++i] : arg.slice('--days='.length);
+        const parsed = raw ? Number(raw) : NaN;
+        if (!Number.isFinite(parsed) || parsed <= 0) {
+          throw new Error("Flag '--days' requires a positive number.");
+        }
+        statsOptions.days = parsed;
+        continue;
+      }
+      const rootFlag = readFlagValue(argv, i, '--root', 'directory path', '<dir>');
+      if (rootFlag) {
+        statsOptions.rootDir = rootFlag.value;
+        i = rootFlag.nextIndex;
+        continue;
+      }
+      throw new Error(`Unknown option for 'stats': '${arg}'. Run 'openapi-mcp --help' for usage.`);
+    }
+    return { action: 'stats', options: statsOptions };
   }
 
   let i = 0;
@@ -345,6 +410,25 @@ if (isDirectExecution) {
       process.exit(runCheckCommand(parsed.options));
     } else if (parsed.action === 'diff') {
       process.exit(runDiffCommand(parsed.options));
+    } else if (parsed.action === 'stats') {
+      const summary = OpenApiTelemetry.getSummary({
+        workspaceRoot: parsed.options.rootDir ?? process.cwd(),
+        filterWorkspace: parsed.options.rootDir,
+        days: parsed.options.days,
+      });
+      writeStdout(parsed.options.json ? JSON.stringify(summary, null, 2) : formatOpenApiStatsText(summary));
+      process.exit(0);
+    } else if (parsed.action === 'update') {
+      runOpenApiMcpUpdate(parsed.options)
+        .then((result) => {
+          writeStdout(parsed.options.json ? JSON.stringify(result, null, 2) : result.message);
+          process.exit(0);
+        })
+        .catch((err) => {
+          const message = err instanceof Error ? err.message : String(err);
+          writeStderr(`[openapi-mcp] ${message}`);
+          process.exit(1);
+        });
     } else {
       runStdioServer(parsed.options).catch((err) => {
         const message = err instanceof Error ? err.stack || err.message : String(err);
