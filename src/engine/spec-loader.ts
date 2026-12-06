@@ -14,8 +14,36 @@ export const DEFAULT_SPEC_CANDIDATES = [
 export const MAX_SPEC_BYTES = 8 * 1024 * 1024;
 export const MAX_SPEC_FILES = 128;
 const MAX_NODE_VISITS = 250_000;
-const MAX_DEPTH = 128;
+export const MAX_DEPTH = 128;
 const MAX_CACHED_SPECS = 8;
+
+export interface SpecLimits {
+  maxSpecBytes: number;
+  maxSpecFiles: number;
+  maxNodeVisits: number;
+  maxCachedSpecs: number;
+}
+
+function parseBoundedEnvInt(
+  raw: string | undefined,
+  fallback: number,
+  min: number,
+  max: number
+): number {
+  if (!raw || !raw.trim()) return fallback;
+  const parsed = Number.parseInt(raw.trim(), 10);
+  if (!Number.isFinite(parsed) || parsed < min) return fallback;
+  return Math.min(parsed, max);
+}
+
+export function resolveSpecLimits(env: NodeJS.ProcessEnv = process.env): SpecLimits {
+  return {
+    maxSpecBytes: parseBoundedEnvInt(env.OPENAPI_MCP_MAX_SPEC_BYTES, MAX_SPEC_BYTES, 1024, 64 * 1024 * 1024),
+    maxSpecFiles: parseBoundedEnvInt(env.OPENAPI_MCP_MAX_SPEC_FILES, MAX_SPEC_FILES, 1, 1024),
+    maxNodeVisits: parseBoundedEnvInt(env.OPENAPI_MCP_MAX_NODE_VISITS, MAX_NODE_VISITS, 1000, 2_000_000),
+    maxCachedSpecs: parseBoundedEnvInt(env.OPENAPI_MCP_MAX_CACHED_SPECS, MAX_CACHED_SPECS, 1, 32),
+  };
+}
 
 export class MissingReferenceError extends Error {
   readonly code = 'REF_FILE_NOT_FOUND';
@@ -65,11 +93,12 @@ const snapshotJson = new WeakMap<object, string>();
 
 /** Serialize loader-owned snapshots once. Library callers can also supply their own data. */
 export function serializeSpec(spec: unknown): string {
+  const limits = resolveSpecLimits();
   const cached = spec !== null && typeof spec === 'object' ? snapshotJson.get(spec) : undefined;
   if (cached !== undefined) return cached;
   const text = JSON.stringify(spec) ?? 'null';
-  if (Buffer.byteLength(text) > MAX_SPEC_BYTES) {
-    throw new Error(`SPEC_LIMIT: Serialized spec exceeds ${MAX_SPEC_BYTES} bytes.`);
+  if (Buffer.byteLength(text) > limits.maxSpecBytes) {
+    throw new Error(`SPEC_LIMIT: Serialized spec exceeds ${limits.maxSpecBytes} bytes.`);
   }
   return text;
 }
@@ -79,22 +108,22 @@ function isPathInside(root: string, candidate: string): boolean {
   return rel !== '..' && !rel.startsWith(`..${sep}`) && !isAbsolute(rel);
 }
 
-function isMissing(error: unknown): boolean {
+export function isSpecFileMissingError(error: unknown): boolean {
   const code = (error as NodeJS.ErrnoException | null)?.code;
   return code === 'ENOENT' || code === 'ENOTDIR';
 }
 
-function resolveRoot(path: string): string {
+export function resolveSpecWorkspaceRoot(path: string): string {
   try {
     const canonicalPath = realpathSync(path);
     if (statSync(canonicalPath).isDirectory()) return canonicalPath;
   } catch (error) {
-    if (!isMissing(error)) throw error;
+    if (!isSpecFileMissingError(error)) throw error;
   }
   throw new Error(`WORKSPACE_NOT_FOUND: Workspace directory '${path}' does not exist.`);
 }
 
-function resolveFile(
+export function resolveLocalSpecFile(
   target: string,
   root: string,
   base: string,
@@ -118,10 +147,14 @@ function resolveFile(
     }
     return { candidate, canonical };
   } catch (error) {
-    if (isMissing(error)) return undefined;
+    if (isSpecFileMissingError(error)) return undefined;
     throw error;
   }
 }
+
+const isMissing = isSpecFileMissingError;
+const resolveRoot = resolveSpecWorkspaceRoot;
+const resolveFile = resolveLocalSpecFile;
 
 function requireFile(target: string, root: string, base: string, rawRoot?: string) {
   const location = resolveFile(target, root, base, rawRoot);
@@ -138,7 +171,7 @@ export function resolveSafeSpecPath(
   return requireFile(targetPath, rootRealPath, baseDir, rawRootDir).canonical;
 }
 
-function discoverSpec(root: string, rawRoot: string, explicitPath?: string): string {
+export function discoverSpec(root: string, rawRoot: string, explicitPath?: string): string {
   if (explicitPath?.trim()) return requireFile(explicitPath, root, root, rawRoot).canonical;
   for (const candidate of DEFAULT_SPEC_CANDIDATES) {
     const location = resolveFile(candidate, root, root);
@@ -162,12 +195,12 @@ export function findOpenApiSpecFile(rootDir: string, explicitPath?: string): str
   return discoverSpec(resolveRoot(rootDir), rootDir, explicitPath);
 }
 
-export function readBoundedFileSnapshot(path: string, availableBytes: number): FileSnapshot {
+export function readBoundedFileSnapshot(path: string, availableBytes: number, maxSpecBytes = resolveSpecLimits().maxSpecBytes): FileSnapshot {
   const fd = openSync(path, constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOFOLLOW ?? 0));
   try {
     const before = fstatSync(fd);
     if (!before.isFile()) throw new Error(`INVALID_SPEC_PATH: '${path}' must be a regular file.`);
-    if (before.size > availableBytes) throw new Error(`SPEC_LIMIT: Source files exceed ${MAX_SPEC_BYTES} bytes.`);
+    if (before.size > availableBytes) throw new Error(`SPEC_LIMIT: Source files exceed ${maxSpecBytes} bytes.`);
     const bytes = Buffer.allocUnsafe(before.size + 1);
     let count = 0;
     while (count < bytes.length) {
@@ -224,12 +257,31 @@ export function resolveJsonPointerSafe(
   return { ok: true, value };
 }
 
-function resolvePointer(document: unknown, fragment: string, ref: string): unknown {
+export function resolvePointer(document: unknown, fragment: string, ref: string): unknown {
   const result = resolveJsonPointerSafe(document, fragment);
   if (!result.ok) {
     throw new Error(`INVALID_REF: '${ref}': ${result.reason}`);
   }
   return result.value;
+}
+
+export type ExpanderPosition = 'document' | 'named-map' | 'example-map' | 'example-object' | 'schema' | 'schema-map' | 'schema-list' | 'literal';
+type Position = ExpanderPosition;
+
+export interface SubtreeExpanderOptions {
+  root: string;
+  entry: string;
+  schema31: boolean;
+  limits: SpecLimits;
+  parseFile: (canonicalPath: string) => unknown;
+  locations: Map<string, string>;
+  schemaUsageMap?: Map<string, Map<string, SchemaUsageRef>>;
+}
+
+export function inferPointerPosition(pointer: string): ExpanderPosition {
+  if (pointer === '' || pointer === '/') return 'document';
+  if (pointer.startsWith('/components/schemas/') || pointer.startsWith('/definitions/')) return 'schema';
+  return 'document';
 }
 
 export function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
@@ -239,7 +291,7 @@ export function deepFreeze<T>(value: T, seen = new WeakSet<object>()): T {
   return Object.freeze(value);
 }
 
-type Position = 'document' | 'named-map' | 'example-map' | 'example-object' | 'schema' | 'schema-map' | 'schema-list' | 'literal';
+type PositionLegacyUnused = Position;
 
 const schemaMaps = new Set(['properties', 'patternProperties', 'dependentSchemas', '$defs', 'definitions']);
 const schemaLists = new Set(['allOf', 'anyOf', 'oneOf', 'prefixItems']);
@@ -325,87 +377,14 @@ function childPosition(parent: Position, key: string, pointer: string): Position
   return 'document';
 }
 
-/**
- * Returns a bounded, immutable snapshot shared by library, index, and query consumers.
- */
-export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpenApiSpec {
-  const rootInput = options.rootDir?.trim() || process.cwd();
-  const root = assertWorkspaceRoot(rootInput, options.allowedRootDir);
-  const entry = discoverSpec(root, rootInput, options.specPath);
-  const snapshots = new Map<string, FileSnapshot>();
-  let remainingBytes = MAX_SPEC_BYTES;
-
-  function snapshot(path: string): FileSnapshot {
-    const existing = snapshots.get(path);
-    if (existing) return existing;
-    if (snapshots.size >= MAX_SPEC_FILES) throw new Error(`SPEC_LIMIT: At most ${MAX_SPEC_FILES} source files are supported.`);
-    const loaded = readBoundedFileSnapshot(path, remainingBytes);
-    remainingBytes -= loaded.size;
-    snapshots.set(path, loaded);
-    return loaded;
-  }
-
-  const cacheId = `${root}\0${entry}`;
-  const cached = specCache.get(cacheId);
-  if (cached?.loaded.rootDir === root) {
-    let fresh = false;
-    try {
-      const locationsMatch = [...cached.locations].every(([alias, canonical]) =>
-        resolveFile(alias, root, root)?.canonical === canonical
-      );
-      fresh = locationsMatch && cached.loaded.dependencies.every((dependency) => {
-        // Fast-path O(1) stat check avoids re-reading and hashing unchanged files on every query.
-        const st = statSync(dependency.filePath);
-        if (st.mtimeMs === dependency.mtimeMs && st.ctimeMs === dependency.ctimeMs && st.size === dependency.size) {
-          return true;
-        }
-        const { mtimeMs, sha256 } = snapshot(dependency.filePath).fingerprint;
-        return mtimeMs === dependency.mtimeMs && sha256 === dependency.sha256;
-      });
-    } catch (error) {
-      if (!isMissing(error) && !(error instanceof Error && error.message.startsWith('SPEC_CHANGED:'))) {
-        throw error;
-      }
-      fresh = false;
-    }
-    specCache.delete(cacheId);
-    if (fresh) {
-      specCache.set(cacheId, cached);
-      return { ...cached.loaded, fromCache: true };
-    }
-    // Reset snapshot accounting so deleted/unused dependencies from the stale cache do not consume byte budget.
-    snapshots.clear();
-    remainingBytes = MAX_SPEC_BYTES;
-  }
-
-  const parsedFiles = new Map<string, unknown>();
-  const fileSourceLocations = new Map<string, Map<string, SourceLocation>>();
-  const locations = new Map<string, string>();
-  function parseFile(path: string): unknown {
-    if (parsedFiles.has(path)) return parsedFiles.get(path);
-    const file = snapshot(path);
-    try {
-      const relFile = relative(root, path).replace(/\\/g, '/');
-      const parsedDoc = parseDocumentWithLocations(file.content, relFile);
-      parsedFiles.set(path, parsedDoc.value);
-      fileSourceLocations.set(path, parsedDoc.locations);
-      return parsedDoc.value;
-    } catch (error) {
-      const message = error instanceof Error ? error.message : String(error);
-      throw new Error(`SPEC_PARSE_ERROR: Failed to parse '${path}': ${message.slice(0, 400)}`);
-    }
-  }
-
-  const document = parseFile(entry);
-  if (!isRecord(document)) throw new Error(`SPEC_PARSE_ERROR: Entry specification '${entry}' must be an object.`);
-  const schema31 = typeof document.openapi === 'string' && /^3\.(?:[1-9]|\d{2,})\./.test(document.openapi);
+export function createSpecNodeExpander(options: SubtreeExpanderOptions) {
+  const { root, entry, schema31, limits, parseFile, locations, schemaUsageMap } = options;
   const ancestors = new WeakSet<object>();
-  const schemaUsageMap = new Map<string, Map<string, SchemaUsageRef>>();
   let visits = 0;
   let expandedBytes = 0;
 
   function recordSchemaUsage(schemaName: string, opCtx: OperationContext | undefined): void {
-    if (!opCtx) return;
+    if (!opCtx || !schemaUsageMap) return;
     const section = opCtx.section ?? 'operation';
     const key = `${opCtx.method} ${opCtx.path}\0${section}`;
     let usages = schemaUsageMap.get(schemaName);
@@ -420,7 +399,7 @@ export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpe
 
   function countBytes(bytes: number): void {
     expandedBytes += bytes;
-    if (expandedBytes > MAX_SPEC_BYTES) throw new Error(`SPEC_LIMIT: Expanded spec exceeds ${MAX_SPEC_BYTES} bytes.`);
+    if (expandedBytes > limits.maxSpecBytes) throw new Error(`SPEC_LIMIT: Expanded spec exceeds ${limits.maxSpecBytes} bytes.`);
   }
 
   function expand(
@@ -431,8 +410,8 @@ export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpe
     position: Position,
     opCtx?: OperationContext
   ): unknown {
-    if (++visits > MAX_NODE_VISITS || depth > MAX_DEPTH) {
-      throw new Error(`SPEC_LIMIT: Spec expansion exceeds ${MAX_NODE_VISITS} nodes or ${MAX_DEPTH} levels.`);
+    if (++visits > limits.maxNodeVisits || depth > MAX_DEPTH) {
+      throw new Error(`SPEC_LIMIT: Spec expansion exceeds ${limits.maxNodeVisits} nodes or ${MAX_DEPTH} levels.`);
     }
     countBytes(4);
     if (node === null || typeof node !== 'object') {
@@ -512,6 +491,98 @@ export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpe
     }
   }
 
+  return {
+    expand,
+    getStats: () => ({ nodeVisits: visits, expandedBytes }),
+  };
+}
+
+/**
+ * Returns a bounded, immutable snapshot shared by library, index, and query consumers.
+ */
+export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpenApiSpec {
+  const limits = resolveSpecLimits();
+  const rootInput = options.rootDir?.trim() || process.cwd();
+  const root = assertWorkspaceRoot(rootInput, options.allowedRootDir);
+  const entry = discoverSpec(root, rootInput, options.specPath);
+  const snapshots = new Map<string, FileSnapshot>();
+  let remainingBytes = limits.maxSpecBytes;
+
+  function snapshot(path: string): FileSnapshot {
+    const existing = snapshots.get(path);
+    if (existing) return existing;
+    if (snapshots.size >= limits.maxSpecFiles) throw new Error(`SPEC_LIMIT: At most ${limits.maxSpecFiles} source files are supported.`);
+    const loaded = readBoundedFileSnapshot(path, remainingBytes, limits.maxSpecBytes);
+    remainingBytes -= loaded.size;
+    snapshots.set(path, loaded);
+    return loaded;
+  }
+
+  const cacheId = `${root}\0${entry}`;
+  const cached = specCache.get(cacheId);
+  if (cached?.loaded.rootDir === root) {
+    let fresh = false;
+    try {
+      const locationsMatch = [...cached.locations].every(([alias, canonical]) =>
+        resolveFile(alias, root, root)?.canonical === canonical
+      );
+      fresh = locationsMatch && cached.loaded.dependencies.every((dependency) => {
+        // Fast-path O(1) stat check avoids re-reading and hashing unchanged files on every query.
+        const st = statSync(dependency.filePath);
+        if (st.mtimeMs === dependency.mtimeMs && st.ctimeMs === dependency.ctimeMs && st.size === dependency.size) {
+          return true;
+        }
+        const { mtimeMs, sha256 } = snapshot(dependency.filePath).fingerprint;
+        return mtimeMs === dependency.mtimeMs && sha256 === dependency.sha256;
+      });
+    } catch (error) {
+      if (!isMissing(error) && !(error instanceof Error && error.message.startsWith('SPEC_CHANGED:'))) {
+        throw error;
+      }
+      fresh = false;
+    }
+    specCache.delete(cacheId);
+    if (fresh) {
+      specCache.set(cacheId, cached);
+      return { ...cached.loaded, fromCache: true };
+    }
+    // Reset snapshot accounting so deleted/unused dependencies from the stale cache do not consume byte budget.
+    snapshots.clear();
+    remainingBytes = limits.maxSpecBytes;
+  }
+
+  const parsedFiles = new Map<string, unknown>();
+  const fileSourceLocations = new Map<string, Map<string, SourceLocation>>();
+  const locations = new Map<string, string>();
+  function parseFile(path: string): unknown {
+    if (parsedFiles.has(path)) return parsedFiles.get(path);
+    const file = snapshot(path);
+    try {
+      const relFile = relative(root, path).replace(/\\/g, '/');
+      const parsedDoc = parseDocumentWithLocations(file.content, relFile);
+      parsedFiles.set(path, parsedDoc.value);
+      fileSourceLocations.set(path, parsedDoc.locations);
+      return parsedDoc.value;
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      throw new Error(`SPEC_PARSE_ERROR: Failed to parse '${path}': ${message.slice(0, 400)}`);
+    }
+  }
+
+  const document = parseFile(entry);
+  if (!isRecord(document)) throw new Error(`SPEC_PARSE_ERROR: Entry specification '${entry}' must be an object.`);
+  const schema31 = typeof document.openapi === 'string' && /^3\.(?:[1-9]|\d{2,})\./.test(document.openapi);
+  const schemaUsageMap = new Map<string, Map<string, SchemaUsageRef>>();
+  const { expand } = createSpecNodeExpander({
+    root,
+    entry,
+    schema31,
+    limits,
+    parseFile,
+    locations,
+    schemaUsageMap,
+  });
+
   const resolved = expand(document, entry, '', 0, 'document');
   if (!isRecord(resolved)) throw new Error('SPEC_PARSE_ERROR: Resolved entry specification must be an object.');
   const spec = deepFreeze(resolved);
@@ -536,7 +607,7 @@ export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpe
   deepFreeze(schemaUsages);
   const loaded = { spec, specPath: entry, rootDir: root, dependencies, cacheKey, sourceLocations, schemaUsages };
   specCache.set(cacheId, { loaded, locations });
-  if (specCache.size > MAX_CACHED_SPECS) specCache.delete(specCache.keys().next().value!);
+  if (specCache.size > limits.maxCachedSpecs) specCache.delete(specCache.keys().next().value!);
   return { ...loaded, fromCache: false };
 }
 

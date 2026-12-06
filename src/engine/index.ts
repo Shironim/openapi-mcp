@@ -12,6 +12,15 @@ export {
   type LoadedOpenApiSpec,
 } from './spec-loader.js';
 
+export {
+  buildRawEndpointSummary,
+  clearLazySpecCache,
+  expandPointerSubtree,
+  loadRawOpenApiDocument,
+  type LazySubtreeExpandResult,
+  type RawOpenApiDocument,
+} from './lazy-expander.js';
+
 export { extractSpecMetadata, type SpecMetadataSummary } from './openapi-utils.js';
 
 export {

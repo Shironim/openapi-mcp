@@ -5,20 +5,25 @@ import { dirname, join } from 'node:path';
 import {
   DEFAULT_MAX_BYTES,
   buildEndpointIndex,
+  buildRawEndpointSummary,
   buildSchemaIndex,
+  clearLazySpecCache,
   clearSpecCache,
   diagnoseOpenApiSpec,
   diffOpenApiSpecs,
   enforceByteBudget,
+  expandPointerSubtree,
   generateOperationExamples,
   generateSchemaExample,
   getMergedOperation,
   loadOpenApiSpec,
+  loadRawOpenApiDocument,
   runSandboxQuery,
   scanWorkspaceSpecs,
   searchEndpoints,
   searchSchemas,
 } from '../src/engine/index';
+import { resolveSpecLimits } from '../src/engine/spec-loader';
 
 const tempDirs: string[] = [];
 
@@ -1103,5 +1108,133 @@ paths:
     expect(report.breaking).toHaveLength(1);
     expect(report.breaking[0]?.code).toBe('ENDPOINT_REMOVED');
     expect(report.breaking[0]?.endpoint).toBe('GET /zz-removed');
+  });
+
+  it('resolves bounded configurable enterprise spec limits from environment overrides', () => {
+    const defaults = resolveSpecLimits({});
+    expect(defaults.maxSpecBytes).toBe(8 * 1024 * 1024);
+    expect(defaults.maxSpecFiles).toBe(128);
+    expect(defaults.maxNodeVisits).toBe(250_000);
+    expect(defaults.maxCachedSpecs).toBe(8);
+
+    const overridden = resolveSpecLimits({
+      OPENAPI_MCP_MAX_SPEC_BYTES: String(32 * 1024 * 1024),
+      OPENAPI_MCP_MAX_SPEC_FILES: '512',
+      OPENAPI_MCP_MAX_NODE_VISITS: '1000000',
+      OPENAPI_MCP_MAX_CACHED_SPECS: '16',
+    });
+    expect(overridden.maxSpecBytes).toBe(32 * 1024 * 1024);
+    expect(overridden.maxSpecFiles).toBe(512);
+    expect(overridden.maxNodeVisits).toBe(1_000_000);
+    expect(overridden.maxCachedSpecs).toBe(16);
+
+    // Clamps above maximums and ignores invalid/below-min values
+    const clamped = resolveSpecLimits({
+      OPENAPI_MCP_MAX_SPEC_BYTES: String(999 * 1024 * 1024),
+      OPENAPI_MCP_MAX_SPEC_FILES: '99999',
+      OPENAPI_MCP_MAX_NODE_VISITS: 'invalid',
+      OPENAPI_MCP_MAX_CACHED_SPECS: '0',
+    });
+    expect(clamped.maxSpecBytes).toBe(64 * 1024 * 1024);
+    expect(clamped.maxSpecFiles).toBe(1024);
+    expect(clamped.maxNodeVisits).toBe(250_000);
+    expect(clamped.maxCachedSpecs).toBe(8);
+  });
+
+  it('lazily expands targeted endpoint/schema subtrees without expanding unrelated paths or external refs', () => {
+    clearLazySpecCache();
+    const { root, write } = createWorkspace();
+    write(
+      'schemas/external.yml',
+      `User:
+  type: object
+  properties:
+    id: { type: string }
+    self:
+      $ref: "#/User"
+`
+    );
+
+    const manyPaths: Record<string, unknown> = {
+      '/users': {
+        get: {
+          operationId: 'listUsers',
+          summary: 'List users',
+          tags: ['Users'],
+          responses: {
+            '200': {
+              description: 'OK',
+              content: {
+                'application/json': {
+                  schema: { $ref: './schemas/external.yml#/User' },
+                },
+              },
+            },
+            '400': {
+              description: 'Bad Request',
+              content: { 'application/json': { schema: { type: 'object' } } },
+            },
+          },
+        },
+      },
+    };
+    for (let i = 0; i < 60; i++) {
+      manyPaths[`/heavy/${i}`] = {
+        post: {
+          operationId: `heavyOp${i}`,
+          summary: `Heavy op ${i}`,
+          responses: {
+            '200': {
+              description: 'OK',
+              content: {
+                'application/json': {
+                  schema: { $ref: `#/components/schemas/HeavyModel` },
+                },
+              },
+            },
+          },
+        },
+      };
+    }
+
+    write(
+      'openapi.yml',
+      JSON.stringify({
+        openapi: '3.1.0',
+        info: { title: 'Lazy API', version: '1.0.0' },
+        paths: manyPaths,
+        components: {
+          schemas: {
+            HeavyModel: {
+              type: 'object',
+              properties: Object.fromEntries(
+                Array.from({ length: 40 }, (_, k) => [`field_${k}`, { type: 'string', description: 'Heavy field' }])
+              ),
+            },
+          },
+        },
+      })
+    );
+
+    const raw = loadRawOpenApiDocument({ rootDir: root });
+    expect(raw.fromCache).toBe(false);
+    // Entry file loaded lazily without reading external ref yet
+    expect(raw.locations.size).toBe(0);
+
+    const summary = buildRawEndpointSummary(raw);
+    expect(summary.totalEndpoints).toBe(61);
+    expect(summary.endpoints[0]?.errorStatusCodes).toEqual(['400']);
+
+    const expanded = expandPointerSubtree(raw, '/paths/~1users/get');
+    expect(expanded.fromCache).toBe(false);
+    expect(expanded.nodeVisits).toBeLessThan(80);
+    const val = expanded.value as any;
+    expect(val.operationId).toBe('listUsers');
+    expect(val.responses['200'].content['application/json'].schema.properties.self).toBe('[Circular: #/User]');
+
+    // Second call hits LRU subtree cache
+    const cachedSubtree = expandPointerSubtree(raw, '/paths/~1users/get');
+    expect(cachedSubtree.fromCache).toBe(true);
+    expect(loadRawOpenApiDocument({ rootDir: root }).fromCache).toBe(true);
   });
 });
