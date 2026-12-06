@@ -87,5 +87,6 @@ jobs:
             release/checksums.txt
             scripts/install.sh
             scripts/install.ps1
+            skills/use-openapi-mcp/SKILL.md
           fail_on_unmatched_files: true
           generate_release_notes: true
