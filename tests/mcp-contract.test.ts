@@ -927,4 +927,67 @@ paths:
       await close();
     }
   });
+
+  it('uses lazy O(endpoints) loading for openapi_inspect(endpoints), rejects pointer with catalog, and returns tool-specific error hints', async () => {
+    const root = mkdtempSync(join(tmpdir(), 'openapi-lazy-res-'));
+    tempDirs.push(root);
+    writeFileSync(
+      join(root, 'openapi.yml'),
+      `openapi: 3.0.3
+info:
+  title: Lazy Test API
+  version: 1.0.0
+paths:
+  /ping:
+    get:
+      summary: Health check
+      responses:
+        "200":
+          description: OK
+        "500":
+          $ref: "#/components/responses/ErrorResp"
+components:
+  responses:
+    ErrorResp:
+      description: Server error
+  schemas:
+    BrokenUnused:
+      $ref: "./non-existent-schema.yml"
+`
+    );
+
+    const { client, close } = await connectClientServer(root);
+    try {
+      // openapi_inspect(target="endpoints") should succeed lazily without resolving BrokenUnused $ref
+      const indexRes = await client.callTool({
+        name: 'openapi_inspect',
+        arguments: { target: 'endpoints' },
+      });
+      expect(indexRes.isError).toBeFalsy();
+      const parsed = JSON.parse(extractToolText(indexRes));
+      expect(parsed.totalEndpoints).toBe(1);
+      expect(parsed.endpoints[0].errorStatusCodes).toContain('500');
+
+      // target="catalog" + pointer must reject cleanly with openapi_inspect hint (not openapi_query)
+      const catPtrErr = await client.callTool({
+        name: 'openapi_inspect',
+        arguments: { target: 'catalog', pointer: '/paths/~1ping/get' },
+      });
+      expect(catPtrErr.isError).toBe(true);
+      const errText = extractToolText(catPtrErr);
+      expect(errText).toContain('INVALID_ARGUMENT');
+      expect(errText).toContain('openapi_inspect(');
+      expect(errText).not.toContain('openapi_query(');
+
+      // Invalid pointer returns openapi_inspect recovery hint
+      const badPtrErr = await client.callTool({
+        name: 'openapi_inspect',
+        arguments: { pointer: '/paths/~1missing/get' },
+      });
+      expect(badPtrErr.isError).toBe(true);
+      expect(extractToolText(badPtrErr)).toContain('openapi_inspect(');
+    } finally {
+      await close();
+    }
+  });
 });

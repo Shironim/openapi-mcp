@@ -87,7 +87,12 @@ const RESOURCE_TEMPLATES = [
       'Search method, path, summary, tags or operationId by substring. Optional exact tag, method, pathPrefix, operationId, and missingErrorContracts filters. Case-insensitive. Follow nextUri for more.',
     mimeType: 'application/json',
   },
-  { uriTemplate: INDEX_URI + '{?root,spec_path}', name: 'Selected endpoint index', mimeType: 'application/json' },
+  {
+    uriTemplate: INDEX_URI + '{?root,spec_path}',
+    name: 'Selected endpoint index',
+    description: 'Read the full soft-capped endpoint index for an explicit workspace root and spec_path.',
+    mimeType: 'application/json',
+  },
   {
     uriTemplate: SCHEMAS_SEARCH_URI + '{?q,usedByPath,unusedOnly,offset,limit,root,spec_path}',
     name: 'Search component schemas',
@@ -95,9 +100,24 @@ const RESOURCE_TEMPLATES = [
       'Search components.schemas by name, property, or description, filter by endpoint path usage or unused schemas. Follow nextUri for more.',
     mimeType: 'application/json',
   },
-  { uriTemplate: SCHEMAS_INDEX_URI + '{?root,spec_path}', name: 'Selected component schemas index', mimeType: 'application/json' },
-  { uriTemplate: DIAGNOSTICS_URI + '{?root,spec_path}', name: 'Selected spec diagnostics', mimeType: 'application/json' },
-  { uriTemplate: CATALOG_URI + '{?root}', name: 'Workspace OpenAPI files for root', mimeType: 'application/json' },
+  {
+    uriTemplate: SCHEMAS_INDEX_URI + '{?root,spec_path}',
+    name: 'Selected component schemas index',
+    description: 'Read the full soft-capped components.schemas/definitions index for an explicit workspace root and spec_path.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: DIAGNOSTICS_URI + '{?root,spec_path}',
+    name: 'Selected spec diagnostics',
+    description: 'Run single-pass validation diagnostics on an explicit workspace root and spec_path.',
+    mimeType: 'application/json',
+  },
+  {
+    uriTemplate: CATALOG_URI + '{?root}',
+    name: 'Workspace OpenAPI files for root',
+    description: 'Discover conventional OpenAPI entry filenames inside an explicit workspace root.',
+    mimeType: 'application/json',
+  },
 ] as const;
 
 function jsonResource(uri: string, text: string) {

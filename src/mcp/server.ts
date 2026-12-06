@@ -1,3 +1,4 @@
+import { statSync } from 'node:fs';
 import { relative } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { Server } from '@modelcontextprotocol/sdk/server/index.js';
@@ -15,15 +16,19 @@ import {
   DEFAULT_MAX_BYTES,
   assertWorkspaceRoot,
   buildEndpointIndex,
+  buildRawEndpointSummary,
   buildSchemaIndex,
   diagnoseOpenApiSpec,
   diffOpenApiSpecs,
+  expandPointerSubtree,
   extractSpecMetadata,
   loadOpenApiSpec,
+  loadRawOpenApiDocument,
   scanWorkspaceSpecs,
   searchEndpoints,
   searchSchemas,
   type LoadedOpenApiSpec,
+  type RawOpenApiDocument,
   type SandboxMetadata,
   type SpecDiffChange,
   type SpecDiffReport,
@@ -33,6 +38,7 @@ import { MAX_QUERY_CODE_LENGTH, evaluateSandboxQuery } from '../engine/query-san
 import { MissingReferenceError } from '../engine/spec-loader.js';
 import { OPENAPI_PROMPTS, getOpenApiPrompt } from './prompts.js';
 import { OPENAPI_RESOURCES, registerResourceHandlers } from './resources.js';
+import { OpenApiTelemetry } from '../telemetry/telemetry.js';
 
 export { OPENAPI_PROMPTS, OPENAPI_RESOURCES, getOpenApiPrompt };
 export const OPENAPI_MCP_VERSION: string = packageInfo.version;
@@ -43,12 +49,12 @@ const DIAGNOSTICS_NAME = 'openapi_diagnostics';
 const INSPECT_NAME = 'openapi_inspect';
 
 export const OPENAPI_MCP_INSTRUCTIONS = [
-  'Use openapi-mcp in local Code Mode (index-first, query-on-demand):',
+  'Use openapi-mcp in local Code Mode (index-first, lazy-expand on demand):',
   'For monorepos read openapi://specs/catalog (or call openapi_inspect with target="catalog"), then pass root/spec_path consistently.',
-  'Discover endpoints with openapi://endpoints/index, openapi://endpoints/search?q=orders&limit=20, or openapi_inspect (supports tag, method, pathPrefix, operationId, missingErrorContracts, root, spec_path). Error status counts indicate declarations only; check errorBodies and query the response for field details.',
+  'Discover endpoints with openapi_inspect (target="endpoints", O(endpoints) lazy load; supports q, tag, method, pathPrefix, operationId, missingErrorContracts) or openapi://endpoints/index / openapi://endpoints/search. Expand a single operation/schema subtree lazily with openapi_inspect({ pointer: "/paths/~1users/get" }) before running full-spec queries.',
   'Inspect reusable models and reverse endpoint usage with openapi://schemas/index, openapi://schemas/search?q=Order, or openapi_inspect(target="schemas"). Run multi-issue contract health checks with openapi://spec/diagnostics or openapi_diagnostics.',
-  '1. Read `openapi://endpoints/index` (or call `openapi_inspect`) for endpoints, 2xx/4xx/5xx status codes, auth schemes, and YAML/JSON `sourceLocation`.',
-  '2. Use `openapi_query` with targeted JavaScript against `spec` and read-only `helpers` (`helpers.op(method, path)`, `helpers.example(method, path, status?)`, `helpers.schemaRefs(name)`, `helpers.meta()`).',
+  '1. Read `openapi://endpoints/index` or call `openapi_inspect({ target: "endpoints" })` for endpoints, 2xx/4xx/5xx status codes, auth schemes, and YAML/JSON `sourceLocation`.',
+  '2. Expand one path/schema lazily via `openapi_inspect({ pointer: "/paths/~1users/get" })`, or run `openapi_query` with targeted JS against resolved `spec` and `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`, `helpers.meta`).',
   '3. Use `openapi_diff` to compare two local specs (`base_spec_path` vs `target_spec_path`) and detect breaking vs non-breaking contract changes.',
   `4. Keep queries scoped to specific paths or schemas. The default \`max_bytes\` is ${DEFAULT_MAX_BYTES} UTF-8 bytes of result text.`,
 ].join('\n');
@@ -96,6 +102,7 @@ const InspectArgsSchema = z.strictObject({
   missingErrorContracts: z.boolean().optional().describe('Filter endpoints missing (true) or having (false) 4xx/5xx error responses.'),
   usedByPath: z.string().trim().optional().describe('Filter schemas used by endpoints matching this path substring (schemas target).'),
   unusedOnly: z.boolean().optional().describe('Filter schemas with zero (true) or >=1 (false) endpoint usages (schemas target).'),
+  pointer: z.string().trim().min(1).optional().describe('Optional JSON Pointer (e.g. "/paths/~1users/get" or "/components/schemas/Order") for lazy single-subtree expansion.'),
   offset: z.number().int().min(0).default(0).describe('Pagination offset (default: 0).'),
   limit: z.number().int().min(1).max(100).optional().describe('Maximum items per page when filtering or paginating (default: 20 when paginated).'),
   max_bytes: z.number().int().min(1).max(MAX_RESULT_BYTES).optional().describe(
@@ -135,7 +142,7 @@ export const OPENAPI_TOOLS = [
   {
     name: INSPECT_NAME,
     description:
-      'Discover workspace OpenAPI files (`catalog`) or inspect/search compact endpoint and schema indexes with `root`, `spec_path`, filters, and pagination.',
+      'Discover workspace OpenAPI files (`catalog`), inspect/search compact endpoint (`O(endpoints)` lazy load) and schema indexes, or lazily expand a single JSON Pointer subtree (`pointer`, e.g. "/paths/~1users/get") without resolving the entire spec.',
     inputSchema: z.toJSONSchema(InspectArgsSchema),
     annotations: READ_ONLY_ANNOTATIONS,
   },
@@ -216,7 +223,7 @@ function formatBudgetedToolResult(value: unknown, text: string, maxBytes?: numbe
   };
 }
 
-function buildActionableToolError(err: unknown): {
+function buildActionableToolError(err: unknown, toolName: string = QUERY_NAME): {
   isError: true;
   content: Array<{ type: 'text'; text: string }>;
 } {
@@ -241,6 +248,15 @@ function buildActionableToolError(err: unknown): {
   } else if (rawMessage.startsWith('SANDBOX_SYNTAX_ERROR:') || rawMessage.startsWith('SANDBOX_RUNTIME_ERROR:')) {
     recoveryHint =
       'Check endpoint/schema keys via `openapi://endpoints/index` or `{ code: "Object.keys(spec.paths ?? {})" }`, then retry with valid JS such as `{ code: "spec.paths[\'/users\']?.post" }`.';
+  } else if (toolName === INSPECT_NAME) {
+    recoveryHint =
+      'Verify `openapi_inspect` arguments (`target`, optional `pointer`, `spec_path`, `root`, `offset`, `limit`, `max_bytes`). Example: `openapi_inspect({ target: "endpoints", q: "users" })` or `openapi_inspect({ pointer: "/paths/~1users/get" })`.';
+  } else if (toolName === DIFF_NAME) {
+    recoveryHint =
+      'Verify `base_spec_path` and `target_spec_path` inside the workspace. Example: `openapi_diff({ base_spec_path: "openapi.yml", target_spec_path: "docs/openapi.yml" })`.';
+  } else if (toolName === DIAGNOSTICS_NAME) {
+    recoveryHint =
+      'Verify `root` and optional `spec_path`. Example: `openapi_diagnostics({ spec_path: "openapi.yml" })`.';
   } else {
     recoveryHint =
       'Verify arguments (`code`, optional `spec_path`, `root`, `max_bytes`). Example: `openapi_query({ code: "spec.paths[\'/users\']?.get?.responses" })`.';
@@ -371,239 +387,329 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
 
   server.setRequestHandler(CallToolRequestSchema, async (request) => {
     await ensureRootsReady();
+    const startedMs = performance.now();
     const { name, arguments: rawArgs } = request.params;
+    const argsObj = isRecord(rawArgs) ? rawArgs : {};
+    const telemetryCtx: {
+      workspaceRoot: string;
+      specPath?: string;
+      sourceBytes?: number;
+      action?: string;
+    } = {
+      workspaceRoot: typeof argsObj.root === 'string' && argsObj.root.trim() ? argsObj.root.trim() : getDefaultRoot(),
+      action: typeof argsObj.target === 'string' ? argsObj.target : undefined,
+    };
 
-    if (name === DIFF_NAME) {
-      const parsed = DiffArgsSchema.safeParse(rawArgs ?? {});
-      if (!parsed.success) {
-        return formatInvalidArgsError(
-          parsed.error,
-          'openapi_diff({ base_spec_path: "openapi.yml", target_spec_path: "docs/openapi.yml" })'
-        );
-      }
-      const { base_spec_path, target_spec_path, root, include_non_breaking, max_bytes } = parsed.data;
+    const readSpecWithTelemetry = (root?: string, specPath?: string) => {
+      const loaded = readSpec(root, specPath);
+      telemetryCtx.workspaceRoot = loaded.rootDir;
+      telemetryCtx.specPath = getRelativeSpecPath(loaded);
       try {
-        const baseLoaded = readSpec(root, base_spec_path);
-        const targetLoaded = readSpec(root, target_spec_path);
-        const report = diffOpenApiSpecs(baseLoaded.spec, targetLoaded.spec, {
-          base: base_spec_path,
-          target: target_spec_path,
-        });
-        return formatBudgetedDiffResult(report, include_non_breaking !== false, max_bytes);
-      } catch (err) {
-        return buildActionableToolError(err);
-      }
-    }
-
-    if (name === DIAGNOSTICS_NAME) {
-      const parsed = DiagnosticsArgsSchema.safeParse(rawArgs ?? {});
-      if (!parsed.success) {
-        return formatInvalidArgsError(
-          parsed.error,
-          'openapi_diagnostics({ root: "/path/to/repo", spec_path: "openapi.yml" })'
-        );
-      }
-      const { root, spec_path, max_bytes } = parsed.data;
-      try {
-        const baseRoot = getDefaultRoot();
-        const targetRoot = root ?? baseRoot;
-        const effectiveSpec = spec_path ?? (root && root !== baseRoot ? undefined : defaultSpec);
-        const report = diagnoseOpenApiSpec({
-          rootDir: targetRoot,
-          specPath: effectiveSpec,
-          allowedRootDir: configuredRoot,
-        });
-        return formatBudgetedToolResult(report, JSON.stringify(report, null, 2), max_bytes);
-      } catch (err) {
-        return buildActionableToolError(err);
-      }
-    }
-
-    if (name === INSPECT_NAME) {
-      const parsed = InspectArgsSchema.safeParse(rawArgs ?? {});
-      if (!parsed.success) {
-        return formatInvalidArgsError(
-          parsed.error,
-          'openapi_inspect({ target: "endpoints", root: "/path/to/repo", q: "orders", limit: 20 })'
-        );
-      }
-      const {
-        target,
-        root,
-        spec_path,
-        q,
-        tag,
-        method,
-        pathPrefix,
-        operationId,
-        missingErrorContracts,
-        usedByPath,
-        unusedOnly,
-        offset,
-        limit,
-        max_bytes,
-      } = parsed.data;
-      try {
-        if (target === 'catalog') {
-          const targetRoot = assertWorkspaceRoot(root ?? getDefaultRoot(), configuredRoot);
-          const catalog = scanWorkspaceSpecs(targetRoot);
-          const payload = catalog.skippedDirCount > 0
-            ? {
-                rootDir: targetRoot,
-                specPaths: catalog.specPaths,
-                skippedDirCount: catalog.skippedDirCount,
-                skippedDirs: catalog.skippedDirs,
-              }
-            : { rootDir: targetRoot, specPaths: catalog.specPaths };
-          return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+        const st = statSync(loaded.specPath);
+        if (st.isFile() && st.size > 0) {
+          telemetryCtx.sourceBytes = (telemetryCtx.sourceBytes ?? 0) + st.size;
         }
+      } catch {
+        // Ignore stat failures for telemetry.
+      }
+      return loaded;
+    };
 
-        const loaded = readSpec(root, spec_path);
-        const relSpecPath = getRelativeSpecPath(loaded);
-        const effectiveMaxBytes = resolveEffectiveMaxBytes(max_bytes);
-        const hasEndpointFilters =
-          q !== undefined || tag !== undefined || method !== undefined || pathPrefix !== undefined ||
-          operationId !== undefined || missingErrorContracts !== undefined;
-        const hasSchemaFilters =
-          q !== undefined || usedByPath !== undefined || unusedOnly !== undefined;
-        const isPaginatedRequest = offset > 0 || limit !== undefined;
+    const readRawSpecWithTelemetry = (root?: string, specPath?: string): RawOpenApiDocument => {
+      const baseRoot = getDefaultRoot();
+      const targetRoot = root ?? baseRoot;
+      const effectiveDefaultSpec = root && root !== baseRoot ? undefined : defaultSpec;
+      const rawDoc = loadRawOpenApiDocument({
+        rootDir: targetRoot,
+        specPath: specPath ?? effectiveDefaultSpec,
+        allowedRootDir: configuredRoot,
+      });
+      telemetryCtx.workspaceRoot = rawDoc.rootDir;
+      telemetryCtx.specPath = relative(rawDoc.rootDir, rawDoc.entryPath).replace(/\\/g, '/') || rawDoc.entryPath;
+      if (rawDoc.entryFingerprint.size > 0) {
+        telemetryCtx.sourceBytes = (telemetryCtx.sourceBytes ?? 0) + rawDoc.entryFingerprint.size;
+      }
+      return rawDoc;
+    };
 
-        if (target === 'schemas') {
-          const schemaIndex = getSchemaIndex(loaded);
-          const makePaged = (pageLimit: number, truncatedByBudget = false) => {
-            const page = searchSchemas(schemaIndex.schemas, {
-              q,
-              usedByPath,
-              unusedOnly,
-              offset,
-              limit: pageLimit,
-            });
-            return {
-              specPath: relSpecPath,
-              title: schemaIndex.title,
-              version: schemaIndex.version,
-              openapiVersion: schemaIndex.openapiVersion,
-              totalSchemas: schemaIndex.totalSchemas,
-              unusedSchemas: schemaIndex.unusedSchemas,
-              offset,
-              limit: pageLimit,
-              totalMatches: page.totalMatches,
-              hasMore: offset + page.schemas.length < page.totalMatches,
-              ...(truncatedByBudget
-                ? { truncatedByBudget: true, hint: 'Full schema index exceeded max_bytes; returning paginated slice. Pass offset/limit or filters (q, usedByPath, unusedOnly).' }
-                : {}),
-              schemas: page.schemas,
-            };
-          };
+    const executeToolCall = async () => {
+      if (name === DIFF_NAME) {
+        const parsed = DiffArgsSchema.safeParse(rawArgs ?? {});
+        if (!parsed.success) {
+          return formatInvalidArgsError(
+            parsed.error,
+            'openapi_diff({ base_spec_path: "openapi.yml", target_spec_path: "docs/openapi.yml" })'
+          );
+        }
+        const { base_spec_path, target_spec_path, root, include_non_breaking, max_bytes } = parsed.data;
+        try {
+          const baseLoaded = readSpecWithTelemetry(root, base_spec_path);
+          const targetLoaded = readSpecWithTelemetry(root, target_spec_path);
+          const report = diffOpenApiSpecs(baseLoaded.spec, targetLoaded.spec, {
+            base: base_spec_path,
+            target: target_spec_path,
+          });
+          return formatBudgetedDiffResult(report, include_non_breaking !== false, max_bytes);
+        } catch (err) {
+          return buildActionableToolError(err, DIFF_NAME);
+        }
+      }
 
-          if (hasSchemaFilters || isPaginatedRequest) {
-            const payload = makePaged(limit ?? 20);
+      if (name === DIAGNOSTICS_NAME) {
+        const parsed = DiagnosticsArgsSchema.safeParse(rawArgs ?? {});
+        if (!parsed.success) {
+          return formatInvalidArgsError(
+            parsed.error,
+            'openapi_diagnostics({ root: "/path/to/repo", spec_path: "openapi.yml" })'
+          );
+        }
+        const { root, spec_path, max_bytes } = parsed.data;
+        try {
+          const baseRoot = getDefaultRoot();
+          const targetRoot = root ?? baseRoot;
+          const effectiveSpec = spec_path ?? (root && root !== baseRoot ? undefined : defaultSpec);
+          telemetryCtx.workspaceRoot = targetRoot;
+          const report = diagnoseOpenApiSpec({
+            rootDir: targetRoot,
+            specPath: effectiveSpec,
+            allowedRootDir: configuredRoot,
+          });
+          return formatBudgetedToolResult(report, JSON.stringify(report, null, 2), max_bytes);
+        } catch (err) {
+          return buildActionableToolError(err, DIAGNOSTICS_NAME);
+        }
+      }
+
+      if (name === INSPECT_NAME) {
+        const parsed = InspectArgsSchema.safeParse(rawArgs ?? {});
+        if (!parsed.success) {
+          return formatInvalidArgsError(
+            parsed.error,
+            'openapi_inspect({ target: "endpoints", root: "/path/to/repo", q: "orders", limit: 20 })'
+          );
+        }
+        const {
+          target,
+          root,
+          spec_path,
+          q,
+          tag,
+          method,
+          pathPrefix,
+          operationId,
+          missingErrorContracts,
+          usedByPath,
+          unusedOnly,
+          pointer,
+          offset,
+          limit,
+          max_bytes,
+        } = parsed.data;
+        telemetryCtx.action = target;
+        try {
+          if (target === 'catalog') {
+            if (pointer) {
+              throw new Error(
+                'INVALID_ARGUMENT: `pointer` cannot be combined with `target: "catalog"`. Omit `pointer` for workspace discovery or use `target: "endpoints"` / `"schemas"` with `pointer`.'
+              );
+            }
+            const targetRoot = assertWorkspaceRoot(root ?? getDefaultRoot(), configuredRoot);
+            telemetryCtx.workspaceRoot = targetRoot;
+            const catalog = scanWorkspaceSpecs(targetRoot);
+            const payload = catalog.skippedDirCount > 0
+              ? {
+                  rootDir: targetRoot,
+                  specPaths: catalog.specPaths,
+                  skippedDirCount: catalog.skippedDirCount,
+                  skippedDirs: catalog.skippedDirs,
+                }
+              : { rootDir: targetRoot, specPaths: catalog.specPaths };
             return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
           }
-          const fullPayload = { ...schemaIndex, specPath: relSpecPath };
-          const fullText = JSON.stringify(fullPayload, null, 2);
-          if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
-            return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
+
+          if (pointer) {
+            const rawDoc = readRawSpecWithTelemetry(root, spec_path);
+            const relSpecPath = relative(rawDoc.rootDir, rawDoc.entryPath).replace(/\\/g, '/') || rawDoc.entryPath;
+            const expanded = expandPointerSubtree(rawDoc, pointer);
+            const payload = {
+              specPath: relSpecPath,
+              pointer: expanded.pointer,
+              nodeVisits: expanded.nodeVisits,
+              fromCache: expanded.fromCache,
+              value: expanded.value,
+            };
+            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
           }
-          const pagedFallback = makePaged(20, true);
-          return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
-        }
 
-        const endpointIndex = getEndpointIndex(loaded);
-        const makePaged = (pageLimit: number, truncatedByBudget = false) => {
-          const page = searchEndpoints(endpointIndex.endpoints, {
-            q,
-            tag,
-            method,
-            pathPrefix,
-            operationId,
-            missingErrorContracts,
-            offset,
-            limit: pageLimit,
-          });
-          return {
-            specPath: relSpecPath,
-            title: endpointIndex.title,
-            version: endpointIndex.version,
-            openapiVersion: endpointIndex.openapiVersion,
-            totalEndpoints: endpointIndex.totalEndpoints,
-            tags: endpointIndex.tags,
-            endpointsWithErrorContracts: endpointIndex.endpointsWithErrorContracts,
-            endpointsMissingErrorContracts: endpointIndex.endpointsMissingErrorContracts,
-            offset,
-            limit: pageLimit,
-            totalMatches: page.totalMatches,
-            hasMore: offset + page.endpoints.length < page.totalMatches,
-            ...(truncatedByBudget
-              ? { truncatedByBudget: true, hint: 'Full endpoint index exceeded max_bytes; returning paginated slice. Pass offset/limit or filters (q, tag, method, pathPrefix).' }
-              : {}),
-            endpoints: page.endpoints,
+          if (target !== 'schemas') {
+            const rawDoc = readRawSpecWithTelemetry(root, spec_path);
+            const relSpecPath = relative(rawDoc.rootDir, rawDoc.entryPath).replace(/\\/g, '/') || rawDoc.entryPath;
+            const effectiveMaxBytes = resolveEffectiveMaxBytes(max_bytes);
+            const hasEndpointFilters =
+              q !== undefined || tag !== undefined || method !== undefined || pathPrefix !== undefined ||
+              operationId !== undefined || missingErrorContracts !== undefined;
+            const isPaginatedRequest = offset > 0 || limit !== undefined;
+            const endpointIndex = buildRawEndpointSummary(rawDoc);
+            const makePaged = (pageLimit: number, truncatedByBudget = false) => {
+              const page = searchEndpoints(endpointIndex.endpoints, {
+                q,
+                tag,
+                method,
+                pathPrefix,
+                operationId,
+                missingErrorContracts,
+                offset,
+                limit: pageLimit,
+              });
+              return {
+                specPath: relSpecPath,
+                title: endpointIndex.title,
+                version: endpointIndex.version,
+                openapiVersion: endpointIndex.openapiVersion,
+                totalEndpoints: endpointIndex.totalEndpoints,
+                tags: endpointIndex.tags,
+                endpointsWithErrorContracts: endpointIndex.endpointsWithErrorContracts,
+                endpointsMissingErrorContracts: endpointIndex.endpointsMissingErrorContracts,
+                offset,
+                limit: pageLimit,
+                totalMatches: page.totalMatches,
+                hasMore: offset + page.endpoints.length < page.totalMatches,
+                ...(truncatedByBudget
+                  ? { truncatedByBudget: true, hint: 'Full endpoint index exceeded max_bytes; returning paginated slice. Pass offset/limit or filters (q, tag, method, pathPrefix).' }
+                  : {}),
+                endpoints: page.endpoints,
+              };
+            };
+
+            if (hasEndpointFilters || isPaginatedRequest) {
+              const payload = makePaged(limit ?? 20);
+              return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+            }
+            const fullPayload = { ...endpointIndex, specPath: relSpecPath };
+            const fullText = JSON.stringify(fullPayload, null, 2);
+            if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
+              return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
+            }
+            const pagedFallback = makePaged(20, true);
+            return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
+          }
+
+          const loaded = readSpecWithTelemetry(root, spec_path);
+          const relSpecPath = getRelativeSpecPath(loaded);
+          const effectiveMaxBytes = resolveEffectiveMaxBytes(max_bytes);
+          const hasSchemaFilters =
+            q !== undefined || usedByPath !== undefined || unusedOnly !== undefined;
+          const isPaginatedRequest = offset > 0 || limit !== undefined;
+
+          if (target === 'schemas') {
+            const schemaIndex = getSchemaIndex(loaded);
+            const makePaged = (pageLimit: number, truncatedByBudget = false) => {
+              const page = searchSchemas(schemaIndex.schemas, {
+                q,
+                usedByPath,
+                unusedOnly,
+                offset,
+                limit: pageLimit,
+              });
+              return {
+                specPath: relSpecPath,
+                title: schemaIndex.title,
+                version: schemaIndex.version,
+                openapiVersion: schemaIndex.openapiVersion,
+                totalSchemas: schemaIndex.totalSchemas,
+                unusedSchemas: schemaIndex.unusedSchemas,
+                offset,
+                limit: pageLimit,
+                totalMatches: page.totalMatches,
+                hasMore: offset + page.schemas.length < page.totalMatches,
+                ...(truncatedByBudget
+                  ? { truncatedByBudget: true, hint: 'Full schema index exceeded max_bytes; returning paginated slice. Pass offset/limit or filters (q, usedByPath, unusedOnly).' }
+                  : {}),
+                schemas: page.schemas,
+              };
+            };
+
+            if (hasSchemaFilters || isPaginatedRequest) {
+              const payload = makePaged(limit ?? 20);
+              return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+            }
+            const fullPayload = { ...schemaIndex, specPath: relSpecPath };
+            const fullText = JSON.stringify(fullPayload, null, 2);
+            if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
+              return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
+            }
+            const pagedFallback = makePaged(20, true);
+            return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
+          }
+          throw new Error(`Unsupported inspect target '${target}'.`);
+        } catch (err) {
+          return buildActionableToolError(err, INSPECT_NAME);
+        }
+      }
+
+      if (name !== QUERY_NAME) {
+        return {
+          isError: true as const,
+          content: [
+            {
+              type: 'text' as const,
+              text: `Unknown tool '${name}'. Available tools: ${OPENAPI_TOOLS.map((t) => t.name).join(', ')}.`,
+            },
+          ],
+        };
+      }
+
+      const parsed = QueryArgsSchema.safeParse(rawArgs ?? {});
+      if (!parsed.success) {
+        return formatInvalidArgsError(parsed.error, `openapi_query({ code: "spec.paths['/users']?.get?.responses" })`);
+      }
+
+      const { code, spec_path, root, max_bytes } = parsed.data;
+      try {
+        const loaded = readSpecWithTelemetry(root, spec_path);
+        const relSpecPath = getRelativeSpecPath(loaded);
+        let metadata = sandboxMetaCache.get(loaded.spec);
+        if (!metadata) {
+          metadata = {
+            sourceLocations: loaded.sourceLocations,
+            schemaUsages: loaded.schemaUsages,
+            specMeta: {
+              specPath: relSpecPath,
+              rootDir: loaded.rootDir,
+              ...extractSpecMetadata(loaded.spec),
+            },
           };
-        };
-
-        if (hasEndpointFilters || isPaginatedRequest) {
-          const payload = makePaged(limit ?? 20);
-          return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+          sandboxMetaCache.set(loaded.spec, metadata);
         }
-        const fullPayload = { ...endpointIndex, specPath: relSpecPath };
-        const fullText = JSON.stringify(fullPayload, null, 2);
-        if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
-          return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
+        const queryResult = evaluateSandboxQuery(loaded.spec, code, { metadata });
+        const value: unknown = queryResult.text === undefined
+          ? { result: null, note: 'Query evaluated to undefined. Use an expression or add a return statement.' }
+          : JSON.parse(queryResult.text);
+        const text = queryResult.text ?? JSON.stringify(value, null, 2);
+        const result = formatBudgetedToolResult(value, text, max_bytes);
+        if (!result.isError && !spec_path) {
+          result.content.push({ type: 'text' as const, text: `Resolved spec: ${relSpecPath}` });
         }
-        const pagedFallback = makePaged(20, true);
-        return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
+        return result;
       } catch (err) {
-        return buildActionableToolError(err);
+        return buildActionableToolError(err, QUERY_NAME);
       }
-    }
+    };
 
-    if (name !== QUERY_NAME) {
-      return {
-        isError: true,
-        content: [
-          {
-            type: 'text' as const,
-            text: `Unknown tool '${name}'. Available tools: ${OPENAPI_TOOLS.map((t) => t.name).join(', ')}.`,
-          },
-        ],
-      };
-    }
-
-    const parsed = QueryArgsSchema.safeParse(rawArgs ?? {});
-    if (!parsed.success) {
-      return formatInvalidArgsError(parsed.error, `openapi_query({ code: "spec.paths['/users']?.get?.responses" })`);
-    }
-
-    const { code, spec_path, root, max_bytes } = parsed.data;
-    try {
-      const loaded = readSpec(root, spec_path);
-      const relSpecPath = getRelativeSpecPath(loaded);
-      let metadata = sandboxMetaCache.get(loaded.spec);
-      if (!metadata) {
-        metadata = {
-          sourceLocations: loaded.sourceLocations,
-          schemaUsages: loaded.schemaUsages,
-          specMeta: {
-            specPath: relSpecPath,
-            rootDir: loaded.rootDir,
-            ...extractSpecMetadata(loaded.spec),
-          },
-        };
-        sandboxMetaCache.set(loaded.spec, metadata);
-      }
-      const queryResult = evaluateSandboxQuery(loaded.spec, code, { metadata });
-      const value: unknown = queryResult.text === undefined
-        ? { result: null, note: 'Query evaluated to undefined. Use an expression or add a return statement.' }
-        : JSON.parse(queryResult.text);
-      const text = queryResult.text ?? JSON.stringify(value, null, 2);
-      const result = formatBudgetedToolResult(value, text, max_bytes);
-      if (!result.isError && !spec_path) {
-        result.content.push({ type: 'text' as const, text: `Resolved spec: ${relSpecPath}` });
-      }
-      return result;
-    } catch (err) {
-      return buildActionableToolError(err);
-    }
+    const finalResult = await executeToolCall();
+    OpenApiTelemetry.recordToolResponse(
+      {
+        tool: name,
+        action: telemetryCtx.action,
+        durationMs: Math.round(performance.now() - startedMs),
+        workspaceRoot: telemetryCtx.workspaceRoot,
+        specPath: telemetryCtx.specPath,
+        sourceBytes: telemetryCtx.sourceBytes,
+        errorCode: name !== DIFF_NAME && name !== DIAGNOSTICS_NAME && name !== INSPECT_NAME && name !== QUERY_NAME ? 'UNKNOWN_TOOL' : undefined,
+      },
+      finalResult
+    );
+    return finalResult;
   });
 
   return server;

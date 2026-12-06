@@ -94,8 +94,8 @@ export function getOpenApiPrompt(
               type: 'text' as const,
               text: [
                 `Synchronize frontend API integration ${targetLabel} using the OpenAPI spec as SSOT:`,
-                '1. Read resource `openapi://endpoints/index` (and `openapi://schemas/index` if shared models are involved) to verify exact path, HTTP method, auth `security`, `sourceLocation`, and all declared status codes (`2xx`, `4xx`, `5xx`).',
-                `2. Call \`openapi_query\` with \`code\` (and optional \`spec_path\` / \`root\` / \`max_bytes\`) using \`${querySnippet}\` to inspect merged path+operation \`parameters\`, \`requestBody\`, \`2xx\` responses, AND every \`4xx\`/\`5xx\` error schema.`,
+                '1. Read resource `openapi://endpoints/index` or call `openapi_inspect({ target: "endpoints" })` (plus `openapi://schemas/index` if shared models are involved) to verify exact path, HTTP method, auth `security`, `sourceLocation`, and declared status codes (`2xx`, `4xx`, `5xx`).',
+                `2. Expand a single subtree lazily with \`openapi_inspect({ pointer: "/paths/..." })\` or call \`openapi_query\` with \`${querySnippet}\` to inspect merged path+operation \`parameters\`, \`requestBody\`, \`2xx\` responses, AND every \`4xx\`/\`5xx\` error schema.`,
                 '3. Compare request payloads, auth headers, success DTOs, and error handling branches (status codes, error codes, ProblemDetails/validation fields) in the frontend codebase against the queried OpenAPI contract and align any mismatches.',
               ].join('\n'),
             },
@@ -119,8 +119,8 @@ export function getOpenApiPrompt(
               type: 'text' as const,
               text: [
                 `Audit 4xx/5xx error contracts ${scopeLabel}:`,
-                '1. Read `openapi://spec/diagnostics` and `openapi://endpoints/index` to inspect `MISSING_ERROR_CONTRACT`, `ERROR_RESPONSE_MISSING_SCHEMA`, `endpointsMissingErrorContracts`, and each endpoint\'s `errorStatusCodes` / `errorBodies`.',
-                `2. Call \`openapi_query\` with \`code\` (and optional \`spec_path\` / \`root\` / \`max_bytes\`) to inspect error response schemas (e.g. \`${queryExample}\`) and verify consistent error structures (such as ProblemDetails / validation error fields) for 400, 401, 403, 404, 422, and 500 responses.`,
+                '1. Read `openapi://spec/diagnostics` and `openapi://endpoints/index` (or call `openapi_diagnostics` / `openapi_inspect`) to inspect `MISSING_ERROR_CONTRACT`, `ERROR_RESPONSE_MISSING_SCHEMA`, `endpointsMissingErrorContracts`, and each endpoint\'s `errorStatusCodes` / `errorBodies`.',
+                `2. Expand specific operations lazily with \`openapi_inspect({ pointer: "/paths/..." })\` or call \`openapi_query\` with \`code\` (e.g. \`${queryExample}\`) to verify consistent error structures (ProblemDetails / validation fields) for 400, 401, 403, 404, 422, and 500 responses.`,
                 '3. Summarize gaps, missing status codes, and schema inconsistencies with exact `sourceLocation` and concrete remediation steps.',
               ].join('\n'),
             },
@@ -168,7 +168,7 @@ export function getOpenApiPrompt(
               type: 'text' as const,
               text: [
                 `Generate deterministic API test fixtures ${targetLabel}:`,
-                '1. Read `openapi://endpoints/index` to verify exact method, path, auth requirements, and declared `2xx` / `4xx` / `5xx` status codes.',
+                '1. Read `openapi://endpoints/index` or call `openapi_inspect({ target: "endpoints" })` (plus `openapi_inspect({ pointer: "/paths/..." })` for lazy subtree details) to verify exact method, path, auth requirements, and declared `2xx` / `4xx` / `5xx` status codes.',
                 `2. Call \`openapi_query\` with \`code\`: \`${exampleSnippet}\` (and \`${opSnippet}\` for required parameters/headers) to synthesize deterministic JSON payloads for request bodies, success responses, and error responses.`,
                 '3. Convert the generated payloads into unit, integration, or E2E test fixtures covering both happy-path `2xx` responses and `4xx`/`5xx` error branches.',
               ].join('\n'),
