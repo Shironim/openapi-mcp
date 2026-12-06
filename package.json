@@ -59,7 +59,7 @@
     "serve": "bun run src/index.ts serve",
     "test": "bun test",
     "typecheck": "tsc --noEmit",
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && node -e \"if(process.platform!=='win32')require('node:fs').chmodSync('dist/index.js',0o755)\"",
     "compile:all": "bun run scripts/compile.ts",
     "prepublishOnly": "bun run typecheck && bun run build && bun test"
   },
