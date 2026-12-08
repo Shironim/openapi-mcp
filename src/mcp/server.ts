@@ -50,13 +50,11 @@ const INSPECT_NAME = 'openapi_inspect';
 
 export const OPENAPI_MCP_INSTRUCTIONS = [
   'Use openapi-mcp in local Code Mode (index-first, lazy-expand on demand):',
-  'For monorepos read openapi://specs/catalog (or call openapi_inspect with target="catalog"), then pass root/spec_path consistently.',
-  'Discover endpoints with openapi_inspect (target="endpoints", O(endpoints) lazy load; supports q, tag, method, pathPrefix, operationId, missingErrorContracts) or openapi://endpoints/index / openapi://endpoints/search. Expand a single operation/schema subtree lazily with openapi_inspect({ pointer: "/paths/~1users/get" }) before running full-spec queries.',
-  'Inspect reusable models and reverse endpoint usage with openapi://schemas/index, openapi://schemas/search?q=Order, or openapi_inspect(target="schemas"). Run multi-issue contract health checks with openapi://spec/diagnostics or openapi_diagnostics.',
-  '1. Read `openapi://endpoints/index` or call `openapi_inspect({ target: "endpoints" })` for endpoints, 2xx/4xx/5xx status codes, auth schemes, and YAML/JSON `sourceLocation`.',
-  '2. Expand one path/schema lazily via `openapi_inspect({ pointer: "/paths/~1users/get" })`, or run `openapi_query` with targeted JS against resolved `spec` and `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`, `helpers.meta`).',
-  '3. Use `openapi_diff` to compare two local specs (`base_spec_path` vs `target_spec_path`) and detect breaking vs non-breaking contract changes.',
-  `4. Keep queries scoped to specific paths or schemas. The default \`max_bytes\` is ${DEFAULT_MAX_BYTES} UTF-8 bytes of result text.`,
+  '1. Monorepos: list specs via `openapi://specs/catalog` or `openapi_inspect({ target: "catalog" })`, then pass `root`/`spec_path` consistently.',
+  '2. Index first: browse endpoints (`openapi://endpoints/index`, `openapi://endpoints/search`, or `openapi_inspect({ target: "endpoints" })` with O(endpoints) lazy load and filters) for 2xx/4xx/5xx status codes, auth schemes, and `sourceLocation`; browse schemas and reverse usage via `openapi://schemas/index`, `openapi://schemas/search`, or `openapi_inspect({ target: "schemas" })`.',
+  '3. Expand or query: lazily expand one operation/schema via `openapi_inspect({ pointer: "/paths/~1users/get" })` before full-spec queries, or run `openapi_query` with targeted JS against resolved `spec` and `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`, `helpers.meta`).',
+  '4. Validate & diff: run contract health checks via `openapi_diagnostics` / `openapi://spec/diagnostics`, and compare two local specs (`base_spec_path` vs `target_spec_path`) via `openapi_diff` for breaking vs non-breaking changes.',
+  `5. Keep queries scoped to specific paths or schemas; default \`max_bytes\` is ${DEFAULT_MAX_BYTES} UTF-8 bytes of result text.`,
 ].join('\n');
 
 const QueryArgsSchema = z.strictObject({
@@ -281,10 +279,22 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
     return relative(loaded.rootDir, loaded.specPath).replace(/\\/g, '/') || loaded.specPath;
   }
 
+  const resolveEffectiveDefaultSpec = (root: string | undefined, baseRoot: string): string | undefined => {
+    if (!defaultSpec) return undefined;
+    if (!root) return defaultSpec;
+    try {
+      return assertWorkspaceRoot(root, configuredRoot) === assertWorkspaceRoot(baseRoot, configuredRoot)
+        ? defaultSpec
+        : undefined;
+    } catch {
+      return undefined;
+    }
+  };
+
   function readSpec(root?: string, specPath?: string) {
     const baseRoot = getDefaultRoot();
     const targetRoot = root ?? baseRoot;
-    const effectiveDefaultSpec = root && root !== baseRoot ? undefined : defaultSpec;
+    const effectiveDefaultSpec = resolveEffectiveDefaultSpec(root, baseRoot);
     return loadOpenApiSpec({
       rootDir: targetRoot,
       specPath: specPath ?? effectiveDefaultSpec,
@@ -323,7 +333,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
     if (configuredRoot) return;
     try {
       if (!server.getClientCapabilities()?.roots) return;
-      const { roots } = await server.listRoots();
+      const { roots } = await server.listRoots(undefined, { timeout: 2000 });
       for (const entry of roots) {
         if (typeof entry.uri === 'string' && entry.uri.startsWith('file://')) {
           try {
@@ -396,7 +406,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
       sourceBytes?: number;
       action?: string;
     } = {
-      workspaceRoot: typeof argsObj.root === 'string' && argsObj.root.trim() ? argsObj.root.trim() : getDefaultRoot(),
+      workspaceRoot: getDefaultRoot(),
       action: typeof argsObj.target === 'string' ? argsObj.target : undefined,
     };
 
@@ -418,7 +428,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
     const readRawSpecWithTelemetry = (root?: string, specPath?: string): RawOpenApiDocument => {
       const baseRoot = getDefaultRoot();
       const targetRoot = root ?? baseRoot;
-      const effectiveDefaultSpec = root && root !== baseRoot ? undefined : defaultSpec;
+      const effectiveDefaultSpec = resolveEffectiveDefaultSpec(root, baseRoot);
       const rawDoc = loadRawOpenApiDocument({
         rootDir: targetRoot,
         specPath: specPath ?? effectiveDefaultSpec,
@@ -467,13 +477,14 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
         try {
           const baseRoot = getDefaultRoot();
           const targetRoot = root ?? baseRoot;
-          const effectiveSpec = spec_path ?? (root && root !== baseRoot ? undefined : defaultSpec);
-          telemetryCtx.workspaceRoot = targetRoot;
+          const effectiveSpec = spec_path ?? resolveEffectiveDefaultSpec(root, baseRoot);
           const report = diagnoseOpenApiSpec({
             rootDir: targetRoot,
             specPath: effectiveSpec,
             allowedRootDir: configuredRoot,
           });
+          telemetryCtx.workspaceRoot = assertWorkspaceRoot(targetRoot, configuredRoot);
+          telemetryCtx.specPath = relative(telemetryCtx.workspaceRoot, report.specPath).replace(/\\/g, '/') || report.specPath;
           return formatBudgetedToolResult(report, JSON.stringify(report, null, 2), max_bytes);
         } catch (err) {
           return buildActionableToolError(err, DIAGNOSTICS_NAME);

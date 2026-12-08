@@ -55,10 +55,12 @@ function getHelpText(): string {
     '  update [version]              Update openapi-mcp to latest (or specified) version (--check, --json)',
     '',
     'Options:',
-    '  --root <dir>                  Workspace root directory (defaults to current directory)',
+    '  --root <dir>                  Workspace root directory, defaults to cwd (serve, check, diff, stats)',
     '  --spec <path>                 Path to OpenAPI spec file (serve, check)',
     '  --strict                      Exit with code 1 if warnings are found (check)',
     '  --fail-on-breaking            Exit with code 1 if breaking changes are found (diff)',
+    '  --days <n>                    Number of trailing days to include in telemetry (stats)',
+    '  --check                       Check for available updates without installing (update)',
     '  --json                        Output results as JSON (check, diff, stats, update)',
     '  -h, --help                    Show this help message',
     '  -v, --version                 Show version number',
@@ -352,11 +354,25 @@ export function runDiffCommand(options: DiffCliOptions): number {
   return options.failOnBreaking && report.hasBreakingChanges ? 1 : 0;
 }
 
+const STDIO_DRAIN_TIMEOUT_MS = 5_000;
+
 export async function runStdioServer(options: OpenApiMcpServerOptions = {}): Promise<void> {
   const server = createOpenApiMcpServer(options);
   const transport = new StdioServerTransport();
 
+  const pendingRequestIds = new Set<string | number>();
+  const activeSends = new Set<Promise<void>>();
+  const drainWaiters: Array<() => void> = [];
+  const notifyDrainIdle = () => {
+    if (pendingRequestIds.size === 0 && activeSends.size === 0) {
+      for (const resolve of drainWaiters.splice(0)) {
+        resolve();
+      }
+    }
+  };
+
   let shuttingDown = false;
+  let drainPromise: Promise<void> | undefined;
   const shutdown = async (reason: string, exitCode = 0): Promise<void> => {
     if (shuttingDown) return;
     shuttingDown = true;
@@ -369,10 +385,42 @@ export async function runStdioServer(options: OpenApiMcpServerOptions = {}): Pro
     process.exit(exitCode);
   };
 
+  const waitForInflightDrain = async (): Promise<void> => {
+    if (pendingRequestIds.size > 0 || activeSends.size > 0) {
+      await new Promise<void>((resolve) => {
+        let timer: ReturnType<typeof setTimeout> | undefined;
+        const finish = () => {
+          if (timer !== undefined) clearTimeout(timer);
+          resolve();
+        };
+        drainWaiters.push(finish);
+        timer = setTimeout(() => {
+          const idx = drainWaiters.indexOf(finish);
+          if (idx >= 0) drainWaiters.splice(idx, 1);
+          resolve();
+        }, STDIO_DRAIN_TIMEOUT_MS);
+        timer.unref?.();
+      });
+    }
+    await new Promise<void>((resolve) => {
+      if (process.stdout.writableFinished || process.stdout.destroyed) {
+        resolve();
+        return;
+      }
+      process.stdout.write('', () => resolve());
+    });
+  };
+
+  const drainAndShutdown = (reason: string, exitCode = 0): Promise<void> => {
+    if (shuttingDown) return Promise.resolve();
+    if (!drainPromise) {
+      drainPromise = waitForInflightDrain().finally(() => shutdown(reason, exitCode));
+    }
+    return drainPromise;
+  };
+
   process.on('SIGINT', () => void shutdown('SIGINT', 0));
   process.on('SIGTERM', () => void shutdown('SIGTERM', 0));
-  process.stdin.on('close', () => void shutdown('stdin:close', 0));
-  process.stdin.on('end', () => void shutdown('stdin:end', 0));
 
   transport.onclose = () => void shutdown('transport:close', 0);
   server.onclose = () => void shutdown('server:close', 0);
@@ -383,6 +431,61 @@ export async function runStdioServer(options: OpenApiMcpServerOptions = {}): Pro
   };
 
   await server.connect(transport);
+
+  const prevOnMessage = transport.onmessage;
+  transport.onmessage = (message) => {
+    if (message && typeof message === 'object') {
+      const msg = message as Record<string, unknown>;
+      if (
+        (typeof msg.id === 'string' || typeof msg.id === 'number') &&
+        typeof msg.method === 'string'
+      ) {
+        pendingRequestIds.add(msg.id);
+      } else if (
+        msg.method === 'notifications/cancelled' &&
+        msg.params &&
+        typeof msg.params === 'object'
+      ) {
+        const reqId = (msg.params as Record<string, unknown>).requestId;
+        if (typeof reqId === 'string' || typeof reqId === 'number') {
+          pendingRequestIds.delete(reqId);
+          notifyDrainIdle();
+        }
+      }
+    }
+    return prevOnMessage?.(message);
+  };
+
+  const origSend = transport.send.bind(transport);
+  transport.send = (message) => {
+    const sendPromise = origSend(message);
+    activeSends.add(sendPromise);
+    const msg = message && typeof message === 'object' ? (message as Record<string, unknown>) : undefined;
+    const isResponseForPending =
+      msg !== undefined &&
+      (typeof msg.id === 'string' || typeof msg.id === 'number') &&
+      typeof msg.method !== 'string';
+    const settle = () => {
+      activeSends.delete(sendPromise);
+      if (isResponseForPending) {
+        pendingRequestIds.delete(msg.id as string | number);
+      }
+      notifyDrainIdle();
+    };
+    return sendPromise.then(
+      () => {
+        settle();
+      },
+      (err) => {
+        settle();
+        throw err;
+      }
+    );
+  };
+
+  process.stdin.on('close', () => void drainAndShutdown('stdin:close', 0));
+  process.stdin.on('end', () => void drainAndShutdown('stdin:end', 0));
+
   writeStderr(`[openapi-mcp] stdio server ready (v${OPENAPI_MCP_VERSION}, pid=${process.pid}).`);
 }
 

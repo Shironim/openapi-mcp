@@ -118,6 +118,28 @@ export function parseChecksumForAsset(checksumsText: string, assetName: string):
   return null;
 }
 
+async function fetchWithTimeout<T>(
+  timeoutMs: number,
+  label: string,
+  run: (signal: AbortSignal) => Promise<T>
+): Promise<T> {
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const timeoutPromise = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      controller.abort();
+      reject(new Error(`Timed out after ${timeoutMs}ms while ${label}.`));
+    }, timeoutMs);
+  });
+  const runPromise = run(controller.signal);
+  runPromise.catch(() => {});
+  try {
+    return await Promise.race([runPromise, timeoutPromise]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
+
 async function fetchLatestNpmVersion(
   pkgName: string,
   fetchFn: typeof fetch,
@@ -216,37 +238,51 @@ export async function runOpenApiMcpUpdate(
     const assetName = resolveReleaseAssetName(BINARY_PREFIX, platform, arch);
     const baseUrl = `https://github.com/${GITHUB_REPO}/releases/download/v${targetVersion}`;
 
-    const checksumRes = await fetchFn(`${baseUrl}/checksums.txt`);
-    if (!checksumRes.ok) {
-      throw new Error(`Failed to fetch checksums.txt for v${targetVersion} (HTTP ${checksumRes.status}).`);
-    }
-    const expectedHash = parseChecksumForAsset(await checksumRes.text(), assetName);
+    const checksumsText = await fetchWithTimeout(timeoutMs, 'fetching checksums.txt', async (signal) => {
+      const checksumRes = await fetchFn(`${baseUrl}/checksums.txt`, { signal });
+      if (!checksumRes.ok) {
+        throw new Error(`Failed to fetch checksums.txt for v${targetVersion} (HTTP ${checksumRes.status}).`);
+      }
+      return await checksumRes.text();
+    });
+    const expectedHash = parseChecksumForAsset(checksumsText, assetName);
     if (!expectedHash) {
       throw new Error(`Checksum entry for ${assetName} not found in v${targetVersion} checksums.txt.`);
     }
 
-    const binRes = await fetchFn(`${baseUrl}/${assetName}`);
-    if (!binRes.ok) {
-      throw new Error(`Failed to download ${assetName} for v${targetVersion} (HTTP ${binRes.status}).`);
-    }
-    const bytes = Buffer.from(await binRes.arrayBuffer());
+    const bytes = await fetchWithTimeout(timeoutMs, `downloading ${assetName}`, async (signal) => {
+      const binRes = await fetchFn(`${baseUrl}/${assetName}`, { signal });
+      if (!binRes.ok) {
+        throw new Error(`Failed to download ${assetName} for v${targetVersion} (HTTP ${binRes.status}).`);
+      }
+      return Buffer.from(await binRes.arrayBuffer());
+    });
     const actualHash = createHash('sha256').update(bytes).digest('hex').toLowerCase();
     if (actualHash !== expectedHash) {
       throw new Error(`SHA-256 checksum mismatch for ${assetName}: expected ${expectedHash}, got ${actualHash}.`);
     }
 
     const tmpPath = `${execPath}.tmp-${process.pid}`;
+    const oldPath = `${execPath}.old`;
+    let movedOriginalToOld = false;
     try {
       fsOps.writeFileSync(tmpPath, bytes);
       if (platform !== 'win32') {
         fsOps.chmodSync(tmpPath, 0o755);
       } else if (fsOps.existsSync(execPath)) {
-        const oldPath = `${execPath}.old`;
         if (fsOps.existsSync(oldPath)) fsOps.unlinkSync(oldPath);
         fsOps.renameSync(execPath, oldPath);
+        movedOriginalToOld = true;
       }
       fsOps.renameSync(tmpPath, execPath);
     } catch (err) {
+      if (movedOriginalToOld && !fsOps.existsSync(execPath) && fsOps.existsSync(oldPath)) {
+        try {
+          fsOps.renameSync(oldPath, execPath);
+        } catch {
+          // ignore rollback failure so the original replacement error is preserved
+        }
+      }
       if (fsOps.existsSync(tmpPath)) {
         try {
           fsOps.unlinkSync(tmpPath);
@@ -275,10 +311,14 @@ export async function runOpenApiMcpUpdate(
       ? ['add', '-g', `${PACKAGE_NAME}@${targetVersion}`]
       : ['install', '-g', `${PACKAGE_NAME}@${targetVersion}`];
 
+  const cmdTimeoutMs = Math.max(timeoutMs, 60_000);
   const runCmd =
     deps.runCommandFn ??
     ((bin: string, args: string[]) => {
-      const res = spawnSync(bin, args, { encoding: 'utf8' });
+      const res = spawnSync(bin, args, { encoding: 'utf8', timeout: cmdTimeoutMs });
+      if (res.error) {
+        return { status: res.status ?? 1, stdout: res.stdout, stderr: res.stderr || res.error.message };
+      }
       return { status: res.status ?? 1, stdout: res.stdout, stderr: res.stderr };
     });
 

@@ -196,11 +196,12 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
       const catalog = scanWorkspaceSpecs(targetRoot);
       const payload = catalog.skippedDirCount > 0
         ? {
+            rootDir: targetRoot,
             specPaths: catalog.specPaths,
             skippedDirCount: catalog.skippedDirCount,
             skippedDirs: catalog.skippedDirs,
           }
-        : { specPaths: catalog.specPaths };
+        : { rootDir: targetRoot, specPaths: catalog.specPaths };
       const text = JSON.stringify(payload);
       if (Buffer.byteLength(text) > MAX_RESULT_BYTES) throw new Error('CATALOG_LIMIT: Select a narrower workspace root.');
       return jsonResource(uri, text);
@@ -208,7 +209,7 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
 
     if (!isIndex && !isSearch && !isSchemaIndex && !isSchemaSearch && !isDiagnostics) {
       throw new Error(
-        `Unknown resource URI '${uri}'. Available resources: ${OPENAPI_RESOURCES.map((r) => r.uri).join(', ')}, and templates '${SEARCH_URI}{?q,tag,method,pathPrefix,operationId,missingErrorContracts,offset,limit,root,spec_path}', '${SCHEMAS_SEARCH_URI}{?q,usedByPath,unusedOnly,offset,limit,root,spec_path}', '${DIAGNOSTICS_URI}{?root,spec_path}', '${CATALOG_URI}{?root}'.`
+        `Unknown resource URI '${uri}'. Available resources: ${OPENAPI_RESOURCES.map((r) => r.uri).join(', ')}, and templates ${RESOURCE_TEMPLATES.map((t) => `'${t.uriTemplate}'`).join(', ')}.`
       );
     }
 
@@ -222,7 +223,20 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
 
     try {
       if (isDiagnostics) {
-        const effectiveSpec = selected.spec_path ?? (selected.root && selected.root !== defaultRoot ? undefined : ctx.defaultSpec);
+        let effectiveSpec = selected.spec_path;
+        if (effectiveSpec === undefined && ctx.defaultSpec) {
+          if (!selected.root) {
+            effectiveSpec = ctx.defaultSpec;
+          } else {
+            try {
+              if (assertWorkspaceRoot(selected.root, ctx.configuredRoot) === assertWorkspaceRoot(defaultRoot, ctx.configuredRoot)) {
+                effectiveSpec = ctx.defaultSpec;
+              }
+            } catch {
+              // Let diagnoseOpenApiSpec surface PATH_TRAVERSAL_DENIED / WORKSPACE_NOT_FOUND
+            }
+          }
+        }
         const report = diagnoseOpenApiSpec({
           rootDir: targetRoot,
           specPath: effectiveSpec,
@@ -283,12 +297,18 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
       if (message.startsWith('SPEC_NOT_FOUND:') || message.startsWith('SPEC_FILE_NOT_FOUND:')) {
+        let canonicalRoot = targetRoot;
+        try {
+          canonicalRoot = assertWorkspaceRoot(targetRoot, ctx.configuredRoot);
+        } catch {
+          // Keep raw targetRoot if canonicalization fails
+        }
         return jsonResource(
           uri,
           JSON.stringify(
             {
               status: 'spec_not_found',
-              workspaceRoot: targetRoot,
+              workspaceRoot: canonicalRoot,
               checkedCandidates: selected.spec_path || ctx.defaultSpec
                 ? [selected.spec_path ?? ctx.defaultSpec]
                 : [...DEFAULT_SPEC_CANDIDATES],
