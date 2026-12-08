@@ -12,7 +12,6 @@ import {
   inferPointerPosition,
   isSpecFileMissingError,
   readBoundedFileSnapshot,
-  resolveJsonPointerSafe,
   resolveLocalSpecFile,
   resolvePointer,
   resolveSpecLimits,
@@ -51,7 +50,6 @@ interface CachedRawDoc {
   fileSourceLocations: Map<string, Map<string, SourceLocation>>;
   snapshots: Map<string, FileSnapshot>;
   locations: Map<string, string>;
-  endpointSummary?: EndpointIndex;
 }
 
 const MAX_RAW_DOCS = 8;
@@ -78,20 +76,26 @@ export function loadRawOpenApiDocument(options: LoadOpenApiSpecOptions = {}): Ra
 
   const existing = rawDocCache.get(cacheId);
   if (existing?.rootDir === root) {
-    let fresh = false;
+    let fresh = true;
     try {
-      const st = statSync(entry);
-      const depMatch =
-        st.mtimeMs === existing.entryFingerprint.mtimeMs &&
-        st.ctimeMs === existing.entryFingerprint.ctimeMs &&
-        st.size === existing.entryFingerprint.size;
-      if (depMatch) {
+      for (const [snapPath, prevSnap] of existing.snapshots.entries()) {
+        const st = statSync(snapPath);
+        const statMatch =
+          st.mtimeMs === prevSnap.fingerprint.mtimeMs &&
+          st.ctimeMs === prevSnap.fingerprint.ctimeMs &&
+          st.size === prevSnap.fingerprint.size;
+        if (!statMatch) {
+          const currentSnap = readBoundedFileSnapshot(snapPath, limits.maxSpecBytes, limits.maxSpecBytes);
+          if (currentSnap.fingerprint.sha256 !== prevSnap.fingerprint.sha256) {
+            fresh = false;
+            break;
+          }
+        }
+      }
+      if (fresh) {
         fresh = [...existing.locations].every(([alias, canonical]) =>
           resolveLocalSpecFile(alias, root, root)?.canonical === canonical
         );
-      } else {
-        const snap = readBoundedFileSnapshot(entry, limits.maxSpecBytes, limits.maxSpecBytes);
-        fresh = snap.fingerprint.sha256 === existing.entryFingerprint.sha256;
       }
     } catch (error) {
       if (!isSpecFileMissingError(error) && !(error instanceof Error && error.message.startsWith('SPEC_CHANGED:'))) {
@@ -105,28 +109,24 @@ export function loadRawOpenApiDocument(options: LoadOpenApiSpecOptions = {}): Ra
       rawDocCache.set(cacheId, existing);
       return toHandle(existing, root, limits, true);
     }
+    for (const key of subtreeCache.keys()) {
+      if (key.startsWith(`${entry}\0`)) subtreeCache.delete(key);
+    }
   }
 
+  const entrySnap = readBoundedFileSnapshot(entry, limits.maxSpecBytes, limits.maxSpecBytes);
   const state: CachedRawDoc = {
     rootDir: root,
     entryPath: entry,
     schema31: false,
-    entryFingerprint: readBoundedFileSnapshot(entry, limits.maxSpecBytes, limits.maxSpecBytes).fingerprint,
+    entryFingerprint: entrySnap.fingerprint,
     parsedFiles: new Map(),
     fileSourceLocations: new Map(),
-    snapshots: new Map(),
+    snapshots: new Map([[entry, entrySnap]]),
     locations: new Map(),
   };
 
-  let remainingBytes = limits.maxSpecBytes;
-  const loadFile = (path: string): unknown => {
-    if (state.parsedFiles.has(path)) return state.parsedFiles.get(path);
-    if (state.snapshots.size >= limits.maxSpecFiles) {
-      throw new Error(`SPEC_LIMIT: At most ${limits.maxSpecFiles} source files are supported.`);
-    }
-    const snap = readBoundedFileSnapshot(path, remainingBytes, limits.maxSpecBytes);
-    remainingBytes -= snap.size;
-    state.snapshots.set(path, snap);
+  const parseSnapshot = (path: string, snap: FileSnapshot): unknown => {
     try {
       const relFile = relative(root, path).replace(/\\/g, '/');
       const parsed = parseDocumentWithLocations(snap.content, relFile);
@@ -139,11 +139,10 @@ export function loadRawOpenApiDocument(options: LoadOpenApiSpecOptions = {}): Ra
     }
   };
 
-  const entryDoc = loadFile(entry);
+  const entryDoc = parseSnapshot(entry, entrySnap);
   if (!isRecord(entryDoc)) {
     throw new Error(`SPEC_PARSE_ERROR: Entry specification '${entry}' must be an object.`);
   }
-  state.entryFingerprint = state.snapshots.get(entry)!.fingerprint;
   state.schema31 = typeof entryDoc.openapi === 'string' && /^3\.(?:[1-9]|\d{2,})\./.test(entryDoc.openapi);
 
   rawDocCache.set(cacheId, state);
@@ -204,11 +203,14 @@ function resolveShallowRefNode(
   rawDoc: RawOpenApiDocument,
   currentFile = rawDoc.entryPath,
   maxHops = 8
-): unknown {
+): { value: unknown; file: string } {
   let cursor = node;
   let file = currentFile;
+  const seen = new Set<object>();
   for (let hop = 0; hop < maxHops; hop++) {
-    if (!isRecord(cursor) || typeof cursor.$ref !== 'string') return cursor;
+    if (!isRecord(cursor) || typeof cursor.$ref !== 'string') return { value: cursor, file };
+    if (seen.has(cursor)) return { value: cursor, file };
+    seen.add(cursor);
     const ref = cursor.$ref.trim();
     const hash = ref.indexOf('#');
     const path = hash < 0 ? ref : ref.slice(0, hash);
@@ -223,7 +225,7 @@ function resolveShallowRefNode(
     cursor = resolvePointer(rawDoc.parseFile(targetFile), fragment, ref);
     file = targetFile;
   }
-  return cursor;
+  return { value: cursor, file };
 }
 
 /**
@@ -236,7 +238,8 @@ export function buildRawEndpointSummary(rawDoc: RawOpenApiDocument): EndpointInd
   const shallowPaths: Record<string, unknown> = {};
 
   for (const [pathKey, rawPathItem] of Object.entries(rawPaths)) {
-    const resolvedPathItem = resolveShallowRefNode(rawPathItem, rawDoc);
+    const resolvedPath = resolveShallowRefNode(rawPathItem, rawDoc);
+    const resolvedPathItem = resolvedPath.value;
     if (!isRecord(resolvedPathItem)) {
       shallowPaths[pathKey] = resolvedPathItem;
       continue;
@@ -245,16 +248,18 @@ export function buildRawEndpointSummary(rawDoc: RawOpenApiDocument): EndpointInd
     const shallowItem: Record<string, unknown> = { ...resolvedPathItem };
     for (const [key, value] of Object.entries(resolvedPathItem)) {
       if (!isRecord(value)) continue;
+      let opFile = resolvedPath.file;
       if (typeof value.$ref === 'string') {
-        const resolvedOp = resolveShallowRefNode(value, rawDoc);
-        shallowItem[key] = resolvedOp;
+        const resolvedOp = resolveShallowRefNode(value, rawDoc, resolvedPath.file);
+        shallowItem[key] = resolvedOp.value;
+        opFile = resolvedOp.file;
       }
       const opObj = shallowItem[key];
       if (isRecord(opObj) && isRecord(opObj.responses)) {
         const nextResponses: Record<string, unknown> = { ...opObj.responses };
         for (const [code, resp] of Object.entries(opObj.responses)) {
           if (isRecord(resp) && typeof resp.$ref === 'string') {
-            nextResponses[code] = resolveShallowRefNode(resp, rawDoc);
+            nextResponses[code] = resolveShallowRefNode(resp, rawDoc, opFile).value;
           }
         }
         shallowItem[key] = { ...opObj, responses: nextResponses };
@@ -268,6 +273,49 @@ export function buildRawEndpointSummary(rawDoc: RawOpenApiDocument): EndpointInd
     rawDoc.entryPath,
     rawDoc.sourceLocations
   );
+}
+
+function resolvePointerSubtreeTarget(
+  rawDoc: RawOpenApiDocument,
+  pointer: string,
+  normalizedPointer: string
+): { value: unknown; file: string } {
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(normalizedPointer);
+  } catch {
+    throw new Error(`INVALID_POINTER: '${pointer}': Invalid URI encoding in JSON Pointer.`);
+  }
+  if (decoded === '') {
+    return { value: rawDoc.entryDoc, file: rawDoc.entryPath };
+  }
+  if (!decoded.startsWith('/')) {
+    throw new Error(`INVALID_POINTER: '${pointer}': Fragment must use a JSON Pointer starting with "/".`);
+  }
+
+  let cursor: unknown = rawDoc.entryDoc;
+  let currentFile = rawDoc.entryPath;
+
+  for (const segment of decoded.slice(1).split('/')) {
+    if (/~(?![01])/.test(segment)) {
+      throw new Error(`INVALID_POINTER: '${pointer}': Invalid pointer escape in '${segment}'.`);
+    }
+    if (isRecord(cursor) && typeof cursor.$ref === 'string') {
+      const resolved = resolveShallowRefNode(cursor, rawDoc, currentFile);
+      cursor = resolved.value;
+      currentFile = resolved.file;
+    }
+    const key = segment.replace(/~1/g, '/').replace(/~0/g, '~');
+    if (Array.isArray(cursor) && /^(0|[1-9]\d*)$/.test(key) && Number(key) < cursor.length) {
+      cursor = cursor[Number(key)];
+    } else if (isRecord(cursor) && Object.hasOwn(cursor, key)) {
+      cursor = cursor[key];
+    } else {
+      throw new Error(`INVALID_POINTER: '${pointer}': Unresolved JSON Pointer segment '${key}'.`);
+    }
+  }
+
+  return { value: cursor, file: currentFile };
 }
 
 /**
@@ -288,10 +336,7 @@ export function expandPointerSubtree(
     return { pointer: normalizedPointer, ...cached, fromCache: true };
   }
 
-  const resolvedTarget = resolveJsonPointerSafe(rawDoc.entryDoc, normalizedPointer);
-  if (!resolvedTarget.ok) {
-    throw new Error(`INVALID_POINTER: '${pointer}': ${resolvedTarget.reason}`);
-  }
+  const resolvedTarget = resolvePointerSubtreeTarget(rawDoc, pointer, normalizedPointer);
 
   const expander = createSpecNodeExpander({
     root: rawDoc.rootDir,
@@ -305,7 +350,7 @@ export function expandPointerSubtree(
   const value = deepFreeze(
     expander.expand(
       resolvedTarget.value,
-      rawDoc.entryPath,
+      resolvedTarget.file,
       normalizedPointer,
       0,
       inferPointerPosition(normalizedPointer)

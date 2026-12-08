@@ -4,13 +4,12 @@ import { isRecord } from './json.js';
 import { extractSecuritySchemeNames, isErrorStatusCode } from './openapi-utils.js';
 import { escapeJsonPointer, parseDocumentWithLocations, type SourceLocation } from './source-map.js';
 import {
-  MAX_SPEC_BYTES,
-  MAX_SPEC_FILES,
   assertWorkspaceRoot,
   findOpenApiSpecFile,
   readBoundedFileSnapshot,
   resolveJsonPointerSafe,
   resolveSafeSpecPath,
+  resolveSpecLimits,
   type LoadOpenApiSpecOptions,
 } from './spec-loader.js';
 
@@ -38,7 +37,6 @@ export interface SpecDiagnosticsReport {
 }
 
 const MAX_DIAGNOSTIC_ISSUES = 200;
-const MAX_DIAGNOSTIC_VISITS = 250_000;
 const MAX_DIAGNOSTIC_DEPTH = 128;
 
 function extractPathTemplateParams(pathKey: string): string[] {
@@ -58,35 +56,64 @@ function extractPathTemplateParams(pathKey: string): string[] {
  * and file-count (`MAX_SPEC_FILES`) bounds as `loadOpenApiSpec`.
  */
 export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecDiagnosticsReport {
+  const limits = resolveSpecLimits();
   const rootInput = options.rootDir?.trim() || process.cwd();
   const rootReal = assertWorkspaceRoot(rootInput, options.allowedRootDir);
   const entryPath = findOpenApiSpecFile(rootInput, options.specPath);
   const relEntry = relative(rootReal, entryPath).replace(/\\/g, '/');
 
-  const issues: SpecDiagnosticIssue[] = [];
+  const errorIssues: SpecDiagnosticIssue[] = [];
+  const advisoryIssues: SpecDiagnosticIssue[] = [];
+  let totalErrors = 0;
+  let totalWarnings = 0;
+  let totalInfo = 0;
   let truncated = false;
   const pushIssue = (issue: SpecDiagnosticIssue) => {
-    if (issues.length >= MAX_DIAGNOSTIC_ISSUES) {
+    if (issue.severity === 'error') {
+      totalErrors++;
+      if (errorIssues.length >= MAX_DIAGNOSTIC_ISSUES) {
+        truncated = true;
+        return;
+      }
+      errorIssues.push(issue);
+      return;
+    }
+    if (issue.severity === 'warning') totalWarnings++;
+    else totalInfo++;
+    if (errorIssues.length + advisoryIssues.length >= MAX_DIAGNOSTIC_ISSUES) {
       truncated = true;
       return;
     }
-    issues.push(issue);
+    advisoryIssues.push(issue);
+  };
+  const buildReport = (): SpecDiagnosticsReport => {
+    const remainingForAdvisory = Math.max(0, MAX_DIAGNOSTIC_ISSUES - errorIssues.length);
+    if (advisoryIssues.length > remainingForAdvisory) {
+      truncated = true;
+    }
+    const issues = [...errorIssues, ...advisoryIssues.slice(0, remainingForAdvisory)];
+    return finalizeReport(entryPath, issues, {
+      errors: totalErrors,
+      warnings: totalWarnings,
+      info: totalInfo,
+      truncated,
+    });
   };
 
   const parsedCache = new Map<string, { value: unknown; locations: Map<string, SourceLocation> } | { error: string }>();
-  let remainingBytes = MAX_SPEC_BYTES;
+  let remainingBytes = limits.maxSpecBytes;
   let loadedFiles = 0;
 
   function loadRawFile(canonicalPath: string): { value: unknown; locations: Map<string, SourceLocation> } | { error: string } {
     const cached = parsedCache.get(canonicalPath);
     if (cached) return cached;
-    if (loadedFiles >= MAX_SPEC_FILES) {
-      const res = { error: `SPEC_LIMIT: At most ${MAX_SPEC_FILES} source files are supported.` };
+    if (loadedFiles >= limits.maxSpecFiles) {
+      const res = { error: `SPEC_LIMIT: At most ${limits.maxSpecFiles} source files are supported.` };
       parsedCache.set(canonicalPath, res);
       return res;
     }
     try {
-      const file = readBoundedFileSnapshot(canonicalPath, remainingBytes);
+      const file = readBoundedFileSnapshot(canonicalPath, remainingBytes, limits.maxSpecBytes);
       remainingBytes -= file.size;
       loadedFiles++;
       const rel = relative(rootReal, canonicalPath).replace(/\\/g, '/');
@@ -108,7 +135,7 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
       message: entryParsed.error,
       location: { file: relEntry, line: 1, col: 1 },
     });
-    return finalizeReport(entryPath, issues, truncated);
+    return buildReport();
   }
 
   if (!isRecord(entryParsed.value)) {
@@ -118,7 +145,7 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
       message: 'Root OpenAPI document must be a YAML/JSON object.',
       location: { file: relEntry, line: 1, col: 1 },
     });
-    return finalizeReport(entryPath, issues, truncated);
+    return buildReport();
   }
 
   const doc = entryParsed.value;
@@ -142,34 +169,47 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
     });
   }
 
-  // 1. Walk raw document to detect all broken/remote/escaping $refs in one pass.
+  // 1. Walk raw document (and any referenced external files) to detect broken/remote/escaping $refs.
   let visits = 0;
   const seenObjects = new WeakSet<object>();
-  function scanRefs(node: unknown, pointer: string, depth: number, inLiteral: boolean): void {
-    if (++visits > MAX_DIAGNOSTIC_VISITS || depth > MAX_DIAGNOSTIC_DEPTH) return;
+  const scannedExternalFiles = new Set<string>([entryPath]);
+  function scanRefs(
+    node: unknown,
+    pointer: string,
+    depth: number,
+    inLiteral: boolean,
+    currentFile: string,
+    currentDoc: unknown,
+    currentLocMap: Map<string, SourceLocation>,
+  ): void {
+    if (++visits > limits.maxNodeVisits || depth > MAX_DIAGNOSTIC_DEPTH) return;
     if (node === null || typeof node !== 'object') return;
     if (seenObjects.has(node)) return;
     seenObjects.add(node);
 
     if (Array.isArray(node)) {
       for (let i = 0; i < node.length; i++) {
-        scanRefs(node[i], `${pointer}/${i}`, depth + 1, inLiteral);
+        scanRefs(node[i], `${pointer}/${i}`, depth + 1, inLiteral, currentFile, currentDoc, currentLocMap);
       }
       return;
     }
 
     const record = node as Record<string, unknown>;
+    const inExamplesEntry = /(?:^|\/)examples\/[^/]+$/.test(pointer);
     if (!inLiteral && typeof record.$ref === 'string') {
       const ref = record.$ref.trim();
       const hash = ref.indexOf('#');
       const filePart = hash < 0 ? ref : ref.slice(0, hash);
       const fragment = hash < 0 ? '' : ref.slice(hash + 1);
-      const nearestLoc = findNearestLocation(locMap, pointer);
+      const nearestLoc = findNearestLocation(currentLocMap, pointer);
 
-      let targetDoc: unknown = doc;
+      let targetDoc: unknown = currentDoc;
+      let targetFile = currentFile;
+      let targetLocMap = currentLocMap;
+      let targetLoadFailed = false;
       if (filePart) {
         try {
-          const targetCanonical = resolveSafeSpecPath(filePart, rootReal, dirname(entryPath), rootInput);
+          const targetCanonical = resolveSafeSpecPath(filePart, rootReal, dirname(currentFile), rootInput);
           const loadedTarget = loadRawFile(targetCanonical);
           if ('error' in loadedTarget) {
             pushIssue({
@@ -179,9 +219,16 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
               pointer,
               ...(nearestLoc ? { location: nearestLoc } : {}),
             });
-            return;
+            targetLoadFailed = true;
+          } else {
+            targetDoc = loadedTarget.value;
+            targetFile = targetCanonical;
+            targetLocMap = loadedTarget.locations;
+            if (!scannedExternalFiles.has(targetCanonical)) {
+              scannedExternalFiles.add(targetCanonical);
+              scanRefs(targetDoc, '', depth + 1, false, targetFile, targetDoc, targetLocMap);
+            }
           }
-          targetDoc = loadedTarget.value;
         } catch (err) {
           const msg = err instanceof Error ? err.message : String(err);
           const code = msg.startsWith('REMOTE_REF_DENIED:')
@@ -196,30 +243,38 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
             pointer,
             ...(nearestLoc ? { location: nearestLoc } : {}),
           });
-          return;
+          targetLoadFailed = true;
         }
       }
 
-      const resolved = resolveJsonPointerSafe(targetDoc, fragment);
-      if (!resolved.ok) {
-        pushIssue({
-          severity: 'error',
-          code: 'BROKEN_REF',
-          message: `Unresolved $ref '${ref}': ${resolved.reason}`,
-          pointer,
-          ...(nearestLoc ? { location: nearestLoc } : {}),
-        });
+      if (!targetLoadFailed) {
+        const resolved = resolveJsonPointerSafe(targetDoc, fragment);
+        if (!resolved.ok) {
+          pushIssue({
+            severity: 'error',
+            code: 'BROKEN_REF',
+            message: `Unresolved $ref '${ref}': ${resolved.reason}`,
+            pointer,
+            ...(nearestLoc ? { location: nearestLoc } : {}),
+          });
+        }
+      }
+      // Also scan OpenAPI 3.1 sibling keywords on the $ref object.
+      for (const [key, val] of Object.entries(record)) {
+        if (key === '$ref') continue;
+        const nextLiteral = inLiteral || key === 'example' || (key === 'value' && inExamplesEntry) || key.startsWith('x-');
+        scanRefs(val, `${pointer}/${escapeJsonPointer(key)}`, depth + 1, nextLiteral, currentFile, currentDoc, currentLocMap);
       }
       return;
     }
 
     for (const [key, val] of Object.entries(record)) {
-      const nextLiteral = inLiteral || key === 'example' || key === 'value' || key.startsWith('x-');
-      scanRefs(val, `${pointer}/${escapeJsonPointer(key)}`, depth + 1, nextLiteral);
+      const nextLiteral = inLiteral || key === 'example' || (key === 'value' && inExamplesEntry) || key.startsWith('x-');
+      scanRefs(val, `${pointer}/${escapeJsonPointer(key)}`, depth + 1, nextLiteral, currentFile, currentDoc, currentLocMap);
     }
   }
 
-  scanRefs(doc, '', 0, false);
+  scanRefs(doc, '', 0, false, entryPath, doc, locMap);
 
   // 2. Semantic & contract quality checks across paths/operations.
   const securitySchemes = new Set<string>(
@@ -253,17 +308,21 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
   checkSecurity(doc.security, '/security', locMap.get('/security'));
   const globalSecurity = extractSecuritySchemeNames(doc.security);
 
-  const resolveRefObject = (candidate: unknown): Record<string, unknown> | undefined => {
+  const resolveRefWithFile = (
+    candidate: unknown,
+    initialFile = entryPath,
+    initialDoc: unknown = doc,
+  ): { value: Record<string, unknown>; file: string; doc: unknown } | undefined => {
     let current: unknown = candidate;
-    let currentFile = entryPath;
-    let currentDoc: unknown = doc;
+    let currentFile = initialFile;
+    let currentDoc = initialDoc;
     const seen = new Set<object>();
 
     for (let depth = 0; depth < 8; depth++) {
       if (!isRecord(current)) return undefined;
       if (seen.has(current)) return undefined;
       seen.add(current);
-      if (typeof current.$ref !== 'string') return current;
+      if (typeof current.$ref !== 'string') return { value: current, file: currentFile, doc: currentDoc };
 
       const ref = current.$ref.trim();
       const hash = ref.indexOf('#');
@@ -295,15 +354,17 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
   const seenOperationIds = new Map<string, string>();
   const pathsObj = isRecord(doc.paths) ? doc.paths : {};
 
-  for (const [pathKey, pathItem] of Object.entries(pathsObj)) {
-    if (!isRecord(pathItem)) continue;
+  for (const [pathKey, rawPathItem] of Object.entries(pathsObj)) {
+    const resolvedPath = resolveRefWithFile(rawPathItem);
+    if (!resolvedPath) continue;
+    const pathItem = resolvedPath.value;
     const escapedPath = escapeJsonPointer(pathKey);
     const templateParams = extractPathTemplateParams(pathKey);
 
     const pathLevelPathParams = new Set<string>();
     if (Array.isArray(pathItem.parameters)) {
       for (const rawParam of pathItem.parameters) {
-        const param = resolveRefObject(rawParam);
+        const param = resolveRefWithFile(rawParam, resolvedPath.file, resolvedPath.doc)?.value;
         if (param && param.in === 'path' && typeof param.name === 'string') {
           pathLevelPathParams.add(param.name);
         }
@@ -311,10 +372,11 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
     }
 
     for (const httpMethod of HTTP_METHODS) {
-      const op = pathItem[httpMethod];
-      if (!isRecord(op)) continue;
+      const resolvedOp = resolveRefWithFile(pathItem[httpMethod], resolvedPath.file, resolvedPath.doc);
+      if (!resolvedOp) continue;
+      const op = resolvedOp.value;
       const opPointer = `/paths/${escapedPath}/${httpMethod}`;
-      const opLoc = locMap.get(opPointer);
+      const opLoc = locMap.get(opPointer) ?? locMap.get(`/paths/${escapedPath}`);
       const opLabel = `${httpMethod.toUpperCase()} ${pathKey}`;
 
       if (typeof op.operationId === 'string' && op.operationId.trim()) {
@@ -337,7 +399,7 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
         const declared = new Set(pathLevelPathParams);
         if (Array.isArray(op.parameters)) {
           for (const rawParam of op.parameters) {
-            const param = resolveRefObject(rawParam);
+            const param = resolveRefWithFile(rawParam, resolvedOp.file, resolvedOp.doc)?.value;
             if (param && param.in === 'path' && typeof param.name === 'string') {
               declared.add(param.name);
             }
@@ -383,7 +445,7 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
         });
       } else {
         for (const code of errorCodes) {
-          const resp = resolveRefObject(responses[code]);
+          const resp = resolveRefWithFile(responses[code], resolvedOp.file, resolvedOp.doc)?.value;
           if (!resp) continue;
           const content = isRecord(resp.content) ? resp.content : undefined;
           const hasSchema =
@@ -403,7 +465,7 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
     }
   }
 
-  return finalizeReport(entryPath, issues, truncated);
+  return buildReport();
 }
 
 function findNearestLocation(locMap: Map<string, SourceLocation>, pointer: string): SourceLocation | undefined {
@@ -418,24 +480,20 @@ function findNearestLocation(locMap: Map<string, SourceLocation>, pointer: strin
   return undefined;
 }
 
-function finalizeReport(specPath: string, issues: SpecDiagnosticIssue[], truncated: boolean): SpecDiagnosticsReport {
-  let errors = 0;
-  let warnings = 0;
-  let info = 0;
-  for (const issue of issues) {
-    if (issue.severity === 'error') errors++;
-    else if (issue.severity === 'warning') warnings++;
-    else info++;
-  }
+function finalizeReport(
+  specPath: string,
+  issues: SpecDiagnosticIssue[],
+  counts: { errors: number; warnings: number; info: number; truncated: boolean },
+): SpecDiagnosticsReport {
   return {
-    valid: errors === 0,
+    valid: counts.errors === 0,
     specPath,
     summary: {
-      errors,
-      warnings,
-      info,
-      totalIssues: issues.length,
-      truncated,
+      errors: counts.errors,
+      warnings: counts.warnings,
+      info: counts.info,
+      totalIssues: counts.errors + counts.warnings + counts.info,
+      truncated: counts.truncated,
     },
     issues,
   };

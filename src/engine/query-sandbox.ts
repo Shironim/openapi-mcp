@@ -32,6 +32,7 @@ export interface SandboxQueryOptions {
 
 const GUEST_HELPERS_SOURCE = `
   const isRec = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+  const hasOwn = (obj, k) => obj != null && Object.hasOwn(obj, k);
   const escPtr = (s) => String(s).replace(/~/g, "~0").replace(/\\//g, "~1");
   const pickType = (t) => typeof t === "string" ? t : Array.isArray(t) ? (t.find((x) => typeof x === "string" && x !== "null") ?? t.find((x) => typeof x === "string")) : undefined;
   const synthStr = (s) => {
@@ -114,7 +115,7 @@ const GUEST_HELPERS_SOURCE = `
     return visit(schema, 0);
   };
   const pickMedia = (content) => {
-    if (isRec(content["application/json"])) return { mediaType: "application/json", media: content["application/json"] };
+    if (hasOwn(content, "application/json") && isRec(content["application/json"])) return { mediaType: "application/json", media: content["application/json"] };
     const jKey = Object.keys(content).find((k) => k.includes("json") && isRec(content[k]));
     if (jKey) return { mediaType: jKey, media: content[jKey] };
     const fKey = Object.keys(content).find((k) => isRec(content[k]));
@@ -132,9 +133,10 @@ const GUEST_HELPERS_SOURCE = `
   const getOp = (method, path) => {
     const specObj = globalThis.spec;
     const paths = isRec(specObj?.paths) ? specObj.paths : null;
-    const item = paths && isRec(paths[path]) ? paths[path] : null;
+    const pKey = String(path ?? "");
+    const item = paths && hasOwn(paths, pKey) && isRec(paths[pKey]) ? paths[pKey] : null;
     const m = String(method ?? "").trim().toLowerCase();
-    const op = item && isRec(item[m]) ? item[m] : null;
+    const op = item && hasOwn(item, m) && isRec(item[m]) ? item[m] : null;
     if (!item || !op) return null;
     const paramMap = new Map();
     const addP = (list) => {
@@ -146,7 +148,9 @@ const GUEST_HELPERS_SOURCE = `
     addP(item.parameters);
     addP(op.parameters);
     const sec = Array.isArray(op.security) ? op.security : Array.isArray(specObj.security) ? specObj.security : undefined;
-    const loc = __meta?.sourceLocations?.["/paths/" + escPtr(path) + "/" + m];
+    const locKey = "/paths/" + escPtr(path) + "/" + m;
+    const locs = __meta?.sourceLocations;
+    const loc = isRec(locs) && hasOwn(locs, locKey) ? locs[locKey] : undefined;
     const res = { method: m.toUpperCase(), path, parameters: [...paramMap.values()] };
     if (typeof op.operationId === "string") res.operationId = op.operationId;
     if (typeof op.summary === "string") res.summary = op.summary;
@@ -171,7 +175,7 @@ const GUEST_HELPERS_SOURCE = `
       if (isRec(op.responses)) {
         const codes = third !== undefined ? [String(third)] : Object.keys(op.responses);
         for (const c of codes) {
-          const r = op.responses[c];
+          const r = hasOwn(op.responses, c) ? op.responses[c] : undefined;
           if (!isRec(r)) continue;
           if (isRec(r.content)) {
             const picked = pickMedia(r.content);
@@ -187,7 +191,8 @@ const GUEST_HELPERS_SOURCE = `
   const schemaRefsHelper = (name) => {
     const usages = __meta?.schemaUsages ?? {};
     if (name === undefined) return usages;
-    return usages[String(name)] ?? [];
+    const k = String(name);
+    return hasOwn(usages, k) ? usages[k] : [];
   };
   const metaHelper = () => __meta?.specMeta ?? null;
   Object.defineProperty(globalThis, "helpers", {

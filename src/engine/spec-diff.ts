@@ -31,19 +31,107 @@ export interface SpecDiffReport {
 const MAX_DIFF_CHANGES_PER_BUCKET = 250;
 const MAX_SCHEMA_DIFF_DEPTH = 6;
 
-function normalizeType(schema: unknown): string {
-  if (typeof schema === 'boolean') return schema ? 'any' : 'never';
-  if (!isRecord(schema)) return 'unknown';
-  if (typeof schema.type === 'string') return schema.type;
+function isNullOnlySchema(schema: unknown): boolean {
+  if (!isRecord(schema)) return false;
+  if (schema.type === 'null') return true;
   if (Array.isArray(schema.type)) {
-    return schema.type.filter((t): t is string => typeof t === 'string').sort().join('|') || 'unknown';
+    const types = schema.type.filter((t): t is string => typeof t === 'string');
+    return types.length > 0 && types.every((t) => t === 'null');
   }
-  if (isRecord(schema.properties)) return 'object';
-  if (schema.items !== undefined) return 'array';
-  if (Array.isArray(schema.oneOf)) return 'oneOf';
-  if (Array.isArray(schema.anyOf)) return 'anyOf';
-  if (Array.isArray(schema.allOf)) return 'allOf';
-  return 'unknown';
+  return false;
+}
+
+interface NormalizedSchemaInfo {
+  coreType: string;
+  nullable: boolean;
+  effectiveSchema: unknown;
+}
+
+function inspectSchema(schema: unknown, depth = 0, seen = new Set<object>()): NormalizedSchemaInfo {
+  if (typeof schema === 'boolean') {
+    return { coreType: schema ? 'any' : 'never', nullable: false, effectiveSchema: schema };
+  }
+  if (!isRecord(schema) || depth > 8 || seen.has(schema)) {
+    return { coreType: 'unknown', nullable: false, effectiveSchema: schema };
+  }
+  seen.add(schema);
+  try {
+    let nullable = schema.nullable === true;
+
+    if (typeof schema.type === 'string') {
+      if (schema.type === 'null') nullable = true;
+      return { coreType: schema.type, nullable, effectiveSchema: schema };
+    }
+
+    if (Array.isArray(schema.type)) {
+      const types = schema.type.filter((t): t is string => typeof t === 'string');
+      if (types.includes('null')) nullable = true;
+      const nonNullTypes = types.filter((t) => t !== 'null');
+      if (nonNullTypes.length > 0) {
+        return {
+          coreType: [...new Set(nonNullTypes)].sort().join('|'),
+          nullable,
+          effectiveSchema: schema,
+        };
+      }
+      if (types.includes('null')) {
+        return { coreType: 'null', nullable: true, effectiveSchema: schema };
+      }
+      return { coreType: 'unknown', nullable, effectiveSchema: schema };
+    }
+
+    if (isRecord(schema.properties)) {
+      return { coreType: 'object', nullable, effectiveSchema: schema };
+    }
+    if (schema.items !== undefined) {
+      return { coreType: 'array', nullable, effectiveSchema: schema };
+    }
+
+    const unionKind = Array.isArray(schema.oneOf) ? 'oneOf' : Array.isArray(schema.anyOf) ? 'anyOf' : null;
+    if (unionKind) {
+      const branches = schema[unionKind] as unknown[];
+      const hasNullBranch = branches.some((b) => isNullOnlySchema(b));
+      if (hasNullBranch) nullable = true;
+      const nonNullBranches = branches.filter((b) => !isNullOnlySchema(b));
+      if (nonNullBranches.length === 0 && hasNullBranch) {
+        return { coreType: 'null', nullable: true, effectiveSchema: schema };
+      }
+      if (nonNullBranches.length === 1 && hasNullBranch) {
+        const inner = inspectSchema(nonNullBranches[0], depth + 1, seen);
+        return {
+          coreType: inner.coreType,
+          nullable: true,
+          effectiveSchema: inner.effectiveSchema,
+        };
+      }
+      return { coreType: unionKind, nullable, effectiveSchema: schema };
+    }
+
+    if (Array.isArray(schema.allOf)) {
+      const branchInfos = schema.allOf.map((branch) => inspectSchema(branch, depth + 1, seen));
+      if (branchInfos.length > 0 && branchInfos.every((b) => b.nullable)) {
+        nullable = true;
+      }
+      if (mergeObjectShape(schema).properties.size > 0) {
+        return { coreType: 'object', nullable, effectiveSchema: schema };
+      }
+      const typed = branchInfos.map((b) => b.coreType).filter((t) => t !== 'unknown');
+      if (typed.length > 0) {
+        const uniqueTypes = new Set(typed);
+        if (uniqueTypes.size === 1) {
+          return { coreType: typed[0]!, nullable, effectiveSchema: schema };
+        }
+        if (uniqueTypes.has('object')) {
+          return { coreType: 'object', nullable, effectiveSchema: schema };
+        }
+      }
+      return { coreType: 'allOf', nullable, effectiveSchema: schema };
+    }
+
+    return { coreType: 'unknown', nullable, effectiveSchema: schema };
+  } finally {
+    seen.delete(schema);
+  }
 }
 
 function mergeObjectShape(schema: unknown, depth = 0): {
@@ -120,8 +208,10 @@ export function diffOpenApiSpecs(
     if (typeof baseSchema === 'string' && baseSchema.startsWith('[Circular:')) return;
     if (typeof targetSchema === 'string' && targetSchema.startsWith('[Circular:')) return;
 
-    const baseType = normalizeType(baseSchema);
-    const targetType = normalizeType(targetSchema);
+    const baseInfo = inspectSchema(baseSchema);
+    const targetInfo = inspectSchema(targetSchema);
+    const baseType = baseInfo.coreType;
+    const targetType = targetInfo.coreType;
     if (baseType !== 'unknown' && targetType !== 'unknown' && baseType !== targetType) {
       record({
         classification: 'breaking',
@@ -133,11 +223,66 @@ export function diffOpenApiSpecs(
       return;
     }
 
-    if (isRecord(baseSchema) && isRecord(targetSchema)) {
-      // Enum changes
-      if (Array.isArray(baseSchema.enum) && Array.isArray(targetSchema.enum)) {
-        const baseEnums = new Set(baseSchema.enum.map((v) => JSON.stringify(v)));
-        const targetEnums = new Set(targetSchema.enum.map((v) => JSON.stringify(v)));
+    if (baseInfo.nullable !== targetInfo.nullable) {
+      if (direction === 'response') {
+        if (!baseInfo.nullable && targetInfo.nullable) {
+          record({
+            classification: 'breaking',
+            code: 'RESPONSE_BECAME_NULLABLE',
+            endpoint,
+            location: loc,
+            message: `Response schema at '${loc}' became nullable.`,
+          });
+        } else {
+          record({
+            classification: 'non_breaking',
+            code: 'RESPONSE_NO_LONGER_NULLABLE',
+            endpoint,
+            location: loc,
+            message: `Response schema at '${loc}' is no longer nullable.`,
+          });
+        }
+      } else if (baseInfo.nullable && !targetInfo.nullable) {
+        record({
+          classification: 'breaking',
+          code: 'REQUEST_NO_LONGER_NULLABLE',
+          endpoint,
+          location: loc,
+          message: `Request schema at '${loc}' is no longer nullable.`,
+        });
+      } else {
+        record({
+          classification: 'non_breaking',
+          code: 'REQUEST_BECAME_NULLABLE',
+          endpoint,
+          location: loc,
+          message: `Request schema at '${loc}' became nullable.`,
+        });
+      }
+    }
+
+    const effBase = baseInfo.effectiveSchema;
+    const effTarget = targetInfo.effectiveSchema;
+    if (isRecord(effBase) && isRecord(effTarget)) {
+      if (!Array.isArray(effBase.enum) && Array.isArray(effTarget.enum) && direction === 'request') {
+        record({
+          classification: 'breaking',
+          code: 'REQUEST_ENUM_ADDED',
+          endpoint,
+          location: loc,
+          message: `Request schema at '${loc}' now restricts values to an enum.`,
+        });
+      } else if (Array.isArray(effBase.enum) && !Array.isArray(effTarget.enum) && direction === 'response') {
+        record({
+          classification: 'breaking',
+          code: 'RESPONSE_ENUM_REMOVED',
+          endpoint,
+          location: loc,
+          message: `Response schema at '${loc}' no longer restricts values to an enum.`,
+        });
+      } else if (Array.isArray(effBase.enum) && Array.isArray(effTarget.enum)) {
+        const baseEnums = new Set(effBase.enum.map((v) => JSON.stringify(v)));
+        const targetEnums = new Set(effTarget.enum.map((v) => JSON.stringify(v)));
         if (direction === 'request') {
           for (const val of baseEnums) {
             if (!targetEnums.has(val)) {
@@ -166,13 +311,13 @@ export function diffOpenApiSpecs(
       }
 
       // Array items
-      if (baseType === 'array' && targetType === 'array' && baseSchema.items !== undefined && targetSchema.items !== undefined) {
-        diffSchemas(baseSchema.items, targetSchema.items, direction, endpoint, `${loc}[]`, depth + 1);
+      if (baseType === 'array' && targetType === 'array' && effBase.items !== undefined && effTarget.items !== undefined) {
+        diffSchemas(effBase.items, effTarget.items, direction, endpoint, `${loc}[]`, depth + 1);
       }
 
       // Object properties & required fields
-      const baseShape = mergeObjectShape(baseSchema);
-      const targetShape = mergeObjectShape(targetSchema);
+      const baseShape = mergeObjectShape(effBase);
+      const targetShape = mergeObjectShape(effTarget);
       if (baseShape.properties.size > 0 || targetShape.properties.size > 0) {
         for (const [prop, basePropSchema] of baseShape.properties) {
           const propLoc = `${loc}.${prop}`;
@@ -298,8 +443,26 @@ export function diffOpenApiSpecs(
           message: `Parameter '${key}' became required.`,
         });
       }
-      if (baseParam.schema !== undefined && targetParam.schema !== undefined) {
-        diffSchemas(baseParam.schema, targetParam.schema, 'request', endpoint, `parameters.${key}`, 0);
+      const baseSchema = baseParam.schema ?? (baseSpec.swagger === '2.0' && baseParam.in !== 'body' ? baseParam : undefined);
+      const targetSchema = targetParam.schema ?? (targetSpec.swagger === '2.0' && targetParam.in !== 'body' ? targetParam : undefined);
+      if (baseSchema !== undefined && targetSchema !== undefined) {
+        diffSchemas(baseSchema, targetSchema, 'request', endpoint, `parameters.${key}`, 0);
+      } else if (baseSchema !== undefined && targetSchema === undefined) {
+        record({
+          classification: 'non_breaking',
+          code: 'REQUEST_SCHEMA_REMOVED',
+          endpoint,
+          location: `parameters.${key}.schema`,
+          message: `Schema for parameter '${key}' was removed.`,
+        });
+      } else if (baseSchema === undefined && targetSchema !== undefined) {
+        record({
+          classification: 'breaking',
+          code: 'REQUEST_SCHEMA_ADDED',
+          endpoint,
+          location: `parameters.${key}.schema`,
+          message: `Schema for parameter '${key}' was added.`,
+        });
       }
     }
     for (const [key, targetParam] of targetParams) {
@@ -349,8 +512,26 @@ export function diffOpenApiSpecs(
         });
         continue;
       }
-      if (isRecord(baseMedia) && baseMedia.schema !== undefined && targetMedia.schema !== undefined) {
-        diffSchemas(baseMedia.schema, targetMedia.schema, 'request', endpoint, `requestBody.${mediaType}`, 0);
+      const baseMediaSchema = isRecord(baseMedia) ? baseMedia.schema : undefined;
+      const targetMediaSchema = targetMedia.schema;
+      if (baseMediaSchema !== undefined && targetMediaSchema !== undefined) {
+        diffSchemas(baseMediaSchema, targetMediaSchema, 'request', endpoint, `requestBody.${mediaType}`, 0);
+      } else if (baseMediaSchema !== undefined && targetMediaSchema === undefined) {
+        record({
+          classification: 'non_breaking',
+          code: 'REQUEST_SCHEMA_REMOVED',
+          endpoint,
+          location: `requestBody.${mediaType}.schema`,
+          message: `Request schema for media type '${mediaType}' was removed.`,
+        });
+      } else if (baseMediaSchema === undefined && targetMediaSchema !== undefined) {
+        record({
+          classification: 'breaking',
+          code: 'REQUEST_SCHEMA_ADDED',
+          endpoint,
+          location: `requestBody.${mediaType}.schema`,
+          message: `Request schema for media type '${mediaType}' was added.`,
+        });
       }
     }
     for (const mediaType of Object.keys(targetReqContent)) {
@@ -382,20 +563,64 @@ export function diffOpenApiSpecs(
       }
       const baseContent = isRecord(baseResp) && isRecord(baseResp.content) ? baseResp.content : {};
       const targetContent = isRecord(targetResp.content) ? targetResp.content : {};
-      for (const [mediaType, baseMedia] of Object.entries(baseContent)) {
-        const targetMedia = targetContent[mediaType];
-        if (!isRecord(targetMedia)) {
+      const baseMediaKeys = Object.keys(baseContent);
+      const targetMediaKeys = Object.keys(targetContent);
+      if (baseMediaKeys.length === 0 && targetMediaKeys.length === 0) {
+        const baseRespSchema = isRecord(baseResp) ? baseResp.schema : undefined;
+        const targetRespSchema = targetResp.schema;
+        if (baseRespSchema !== undefined && targetRespSchema !== undefined) {
+          diffSchemas(baseRespSchema, targetRespSchema, 'response', endpoint, `responses.${status}.schema`, 0);
+        } else if (baseRespSchema !== undefined && targetRespSchema === undefined) {
           record({
             classification: 'breaking',
-            code: 'RESPONSE_MEDIA_TYPE_REMOVED',
+            code: 'RESPONSE_SCHEMA_REMOVED',
             endpoint,
-            location: `responses.${status}.${mediaType}`,
-            message: `Response media type '${mediaType}' for status '${status}' was removed.`,
+            location: `responses.${status}.schema`,
+            message: `Response schema for status '${status}' was removed.`,
           });
-          continue;
+        } else if (baseRespSchema === undefined && targetRespSchema !== undefined) {
+          record({
+            classification: 'non_breaking',
+            code: 'RESPONSE_SCHEMA_ADDED',
+            endpoint,
+            location: `responses.${status}.schema`,
+            message: `Response schema for status '${status}' was added.`,
+          });
         }
-        if (isRecord(baseMedia) && baseMedia.schema !== undefined && targetMedia.schema !== undefined) {
-          diffSchemas(baseMedia.schema, targetMedia.schema, 'response', endpoint, `responses.${status}.${mediaType}`, 0);
+      } else {
+        for (const [mediaType, baseMedia] of Object.entries(baseContent)) {
+          const targetMedia = targetContent[mediaType];
+          if (!isRecord(targetMedia)) {
+            record({
+              classification: 'breaking',
+              code: 'RESPONSE_MEDIA_TYPE_REMOVED',
+              endpoint,
+              location: `responses.${status}.${mediaType}`,
+              message: `Response media type '${mediaType}' for status '${status}' was removed.`,
+            });
+            continue;
+          }
+          const baseMediaSchema = isRecord(baseMedia) ? baseMedia.schema : undefined;
+          const targetMediaSchema = targetMedia.schema;
+          if (baseMediaSchema !== undefined && targetMediaSchema !== undefined) {
+            diffSchemas(baseMediaSchema, targetMediaSchema, 'response', endpoint, `responses.${status}.${mediaType}`, 0);
+          } else if (baseMediaSchema !== undefined && targetMediaSchema === undefined) {
+            record({
+              classification: 'breaking',
+              code: 'RESPONSE_SCHEMA_REMOVED',
+              endpoint,
+              location: `responses.${status}.${mediaType}.schema`,
+              message: `Response schema for status '${status}' media type '${mediaType}' was removed.`,
+            });
+          } else if (baseMediaSchema === undefined && targetMediaSchema !== undefined) {
+            record({
+              classification: 'non_breaking',
+              code: 'RESPONSE_SCHEMA_ADDED',
+              endpoint,
+              location: `responses.${status}.${mediaType}.schema`,
+              message: `Response schema for status '${status}' media type '${mediaType}' was added.`,
+            });
+          }
         }
       }
     }
