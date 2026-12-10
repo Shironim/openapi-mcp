@@ -1,3 +1,4 @@
+import { ErrorCode, McpError } from '@modelcontextprotocol/sdk/types.js';
 import { HTTP_METHODS } from '../engine/index.js';
 
 const METHOD_PREFIX = new RegExp(`^(?:${HTTP_METHODS.join('|')})\\s+`, 'i');
@@ -179,7 +180,8 @@ export function getOpenApiPrompt(
     }
 
     default:
-      throw new Error(
+      throw new McpError(
+        ErrorCode.InvalidParams,
         `Unknown prompt '${name}'. Available prompts: ${OPENAPI_PROMPTS.map((p) => p.name).join(', ')}.`
       );
   }

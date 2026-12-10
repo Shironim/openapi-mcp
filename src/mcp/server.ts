@@ -10,7 +10,7 @@ import {
   RootsListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import packageInfo from '../../package.json' with { type: 'json' };
+import { OPENAPI_MCP_VERSION } from '../version.js';
 import { MAX_RESULT_BYTES, enforceSerializedByteBudget } from '../engine/budget.js';
 import {
   DEFAULT_MAX_BYTES,
@@ -38,10 +38,10 @@ import { MAX_QUERY_CODE_LENGTH, evaluateSandboxQuery } from '../engine/query-san
 import { MissingReferenceError } from '../engine/spec-loader.js';
 import { OPENAPI_PROMPTS, getOpenApiPrompt } from './prompts.js';
 import { OPENAPI_RESOURCES, registerResourceHandlers } from './resources.js';
+import { resolveEffectiveDefaultSpec } from './spec-selection.js';
 import { OpenApiTelemetry } from '../telemetry/telemetry.js';
 
-export { OPENAPI_PROMPTS, OPENAPI_RESOURCES, getOpenApiPrompt };
-export const OPENAPI_MCP_VERSION: string = packageInfo.version;
+export { OPENAPI_MCP_VERSION, OPENAPI_PROMPTS, OPENAPI_RESOURCES, getOpenApiPrompt };
 
 const QUERY_NAME = 'openapi_query';
 const DIFF_NAME = 'openapi_diff';
@@ -141,7 +141,7 @@ export const OPENAPI_TOOLS = [
     name: INSPECT_NAME,
     description:
       'Discover workspace OpenAPI files (`catalog`), inspect/search compact endpoint (`O(endpoints)` lazy load) and schema indexes, or lazily expand a single JSON Pointer subtree (`pointer`, e.g. "/paths/~1users/get") without resolving the entire spec.',
-    inputSchema: z.toJSONSchema(InspectArgsSchema),
+    inputSchema: z.toJSONSchema(InspectArgsSchema, { io: 'input' }),
     annotations: READ_ONLY_ANNOTATIONS,
   },
 ] as const;
@@ -206,8 +206,8 @@ function formatBudgetedDiffResult(
   return formatBudgetedToolResult(compacted, JSON.stringify(compacted, null, 2), maxBytes);
 }
 
-function formatBudgetedToolResult(value: unknown, text: string, maxBytes?: number) {
-  const result = enforceSerializedByteBudget(value, text, maxBytes);
+function formatBudgetedToolResult(value: unknown, text: string, maxBytes?: number, toolName?: string) {
+  const result = enforceSerializedByteBudget(value, text, maxBytes, toolName);
   if (!result.ok) {
     return {
       isError: true as const,
@@ -279,23 +279,22 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
     return relative(loaded.rootDir, loaded.specPath).replace(/\\/g, '/') || loaded.specPath;
   }
 
-  const resolveEffectiveDefaultSpec = (root: string | undefined, baseRoot: string): string | undefined => {
-    if (!defaultSpec) return undefined;
-    if (!root) return defaultSpec;
-    try {
-      return assertWorkspaceRoot(root, configuredRoot) === assertWorkspaceRoot(baseRoot, configuredRoot)
-        ? defaultSpec
-        : undefined;
-    } catch {
-      return undefined;
-    }
-  };
-
   function readSpec(root?: string, specPath?: string) {
     const baseRoot = getDefaultRoot();
     const targetRoot = root ?? baseRoot;
-    const effectiveDefaultSpec = resolveEffectiveDefaultSpec(root, baseRoot);
+    const effectiveDefaultSpec = resolveEffectiveDefaultSpec(root, baseRoot, defaultSpec, configuredRoot);
     return loadOpenApiSpec({
+      rootDir: targetRoot,
+      specPath: specPath ?? effectiveDefaultSpec,
+      allowedRootDir: configuredRoot,
+    });
+  }
+
+  function readRawSpec(root?: string, specPath?: string): RawOpenApiDocument {
+    const baseRoot = getDefaultRoot();
+    const targetRoot = root ?? baseRoot;
+    const effectiveDefaultSpec = resolveEffectiveDefaultSpec(root, baseRoot, defaultSpec, configuredRoot);
+    return loadRawOpenApiDocument({
       rootDir: targetRoot,
       specPath: specPath ?? effectiveDefaultSpec,
       allowedRootDir: configuredRoot,
@@ -426,14 +425,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
     };
 
     const readRawSpecWithTelemetry = (root?: string, specPath?: string): RawOpenApiDocument => {
-      const baseRoot = getDefaultRoot();
-      const targetRoot = root ?? baseRoot;
-      const effectiveDefaultSpec = resolveEffectiveDefaultSpec(root, baseRoot);
-      const rawDoc = loadRawOpenApiDocument({
-        rootDir: targetRoot,
-        specPath: specPath ?? effectiveDefaultSpec,
-        allowedRootDir: configuredRoot,
-      });
+      const rawDoc = readRawSpec(root, specPath);
       telemetryCtx.workspaceRoot = rawDoc.rootDir;
       telemetryCtx.specPath = relative(rawDoc.rootDir, rawDoc.entryPath).replace(/\\/g, '/') || rawDoc.entryPath;
       if (rawDoc.entryFingerprint.size > 0) {
@@ -477,7 +469,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
         try {
           const baseRoot = getDefaultRoot();
           const targetRoot = root ?? baseRoot;
-          const effectiveSpec = spec_path ?? resolveEffectiveDefaultSpec(root, baseRoot);
+          const effectiveSpec = spec_path ?? resolveEffectiveDefaultSpec(root, baseRoot, defaultSpec, configuredRoot);
           const report = diagnoseOpenApiSpec({
             rootDir: targetRoot,
             specPath: effectiveSpec,
@@ -485,7 +477,32 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
           });
           telemetryCtx.workspaceRoot = assertWorkspaceRoot(targetRoot, configuredRoot);
           telemetryCtx.specPath = relative(telemetryCtx.workspaceRoot, report.specPath).replace(/\\/g, '/') || report.specPath;
-          return formatBudgetedToolResult(report, JSON.stringify(report, null, 2), max_bytes);
+          const reportText = JSON.stringify(report, null, 2);
+          const effectiveMaxBytes = resolveEffectiveMaxBytes(max_bytes);
+          if (Buffer.byteLength(reportText, 'utf8') <= effectiveMaxBytes) {
+            return formatBudgetedToolResult(report, reportText, max_bytes, DIAGNOSTICS_NAME);
+          }
+          // Group repetitive diagnostics by code so large specs fit within the default response budget.
+          const grouped = new Map<string, { code: string; severity: string; count: number; samples: typeof report.issues }>();
+          for (const issue of report.issues) {
+            const key = `${issue.severity}:${issue.code}`;
+            let entry = grouped.get(key);
+            if (!entry) {
+              entry = { code: issue.code, severity: issue.severity, count: 0, samples: [] };
+              grouped.set(key, entry);
+            }
+            entry.count++;
+            if (entry.samples.length < 5) entry.samples.push(issue);
+          }
+          const compactedReport = {
+            ...report,
+            truncatedByBudget: true,
+            totalIssues: report.issues.length,
+            groupedIssues: [...grouped.values()],
+            issues: report.issues.slice(0, 15),
+            hint: 'Diagnostics exceeded max_bytes; returning grouped summary + first 15 issues. Pass a larger max_bytes for full issue list.',
+          };
+          return formatBudgetedToolResult(compactedReport, JSON.stringify(compactedReport, null, 2), max_bytes, DIAGNOSTICS_NAME);
         } catch (err) {
           return buildActionableToolError(err, DIAGNOSTICS_NAME);
         }
@@ -580,7 +597,8 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
                 totalEndpoints: endpointIndex.totalEndpoints,
                 tags: endpointIndex.tags,
                 endpointsWithErrorContracts: endpointIndex.endpointsWithErrorContracts,
-                endpointsMissingErrorContracts: endpointIndex.endpointsMissingErrorContracts,
+                endpointsMissingErrorContractsCount: endpointIndex.endpointsMissingErrorContracts.length,
+                ...(missingErrorContracts ? { endpointsMissingErrorContracts: endpointIndex.endpointsMissingErrorContracts } : {}),
                 offset,
                 limit: pageLimit,
                 totalMatches: page.totalMatches,
@@ -612,47 +630,44 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
             q !== undefined || usedByPath !== undefined || unusedOnly !== undefined;
           const isPaginatedRequest = offset > 0 || limit !== undefined;
 
-          if (target === 'schemas') {
-            const schemaIndex = getSchemaIndex(loaded);
-            const makePaged = (pageLimit: number, truncatedByBudget = false) => {
-              const page = searchSchemas(schemaIndex.schemas, {
-                q,
-                usedByPath,
-                unusedOnly,
-                offset,
-                limit: pageLimit,
-              });
-              return {
-                specPath: relSpecPath,
-                title: schemaIndex.title,
-                version: schemaIndex.version,
-                openapiVersion: schemaIndex.openapiVersion,
-                totalSchemas: schemaIndex.totalSchemas,
-                unusedSchemas: schemaIndex.unusedSchemas,
-                offset,
-                limit: pageLimit,
-                totalMatches: page.totalMatches,
-                hasMore: offset + page.schemas.length < page.totalMatches,
-                ...(truncatedByBudget
-                  ? { truncatedByBudget: true, hint: 'Full schema index exceeded max_bytes; returning paginated slice. Pass offset/limit or filters (q, usedByPath, unusedOnly).' }
-                  : {}),
-                schemas: page.schemas,
-              };
+          const schemaIndex = getSchemaIndex(loaded);
+          const makePaged = (pageLimit: number, truncatedByBudget = false) => {
+            const page = searchSchemas(schemaIndex.schemas, {
+              q,
+              usedByPath,
+              unusedOnly,
+              offset,
+              limit: pageLimit,
+            });
+            return {
+              specPath: relSpecPath,
+              title: schemaIndex.title,
+              version: schemaIndex.version,
+              openapiVersion: schemaIndex.openapiVersion,
+              totalSchemas: schemaIndex.totalSchemas,
+              unusedSchemas: schemaIndex.unusedSchemas,
+              offset,
+              limit: pageLimit,
+              totalMatches: page.totalMatches,
+              hasMore: offset + page.schemas.length < page.totalMatches,
+              ...(truncatedByBudget
+                ? { truncatedByBudget: true, hint: 'Full schema index exceeded max_bytes; returning paginated slice. Pass offset/limit or filters (q, usedByPath, unusedOnly).' }
+                : {}),
+              schemas: page.schemas,
             };
+          };
 
-            if (hasSchemaFilters || isPaginatedRequest) {
-              const payload = makePaged(limit ?? 20);
-              return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
-            }
-            const fullPayload = { ...schemaIndex, specPath: relSpecPath };
-            const fullText = JSON.stringify(fullPayload, null, 2);
-            if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
-              return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
-            }
-            const pagedFallback = makePaged(20, true);
-            return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
+          if (hasSchemaFilters || isPaginatedRequest) {
+            const payload = makePaged(limit ?? 20);
+            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
           }
-          throw new Error(`Unsupported inspect target '${target}'.`);
+          const fullPayload = { ...schemaIndex, specPath: relSpecPath };
+          const fullText = JSON.stringify(fullPayload, null, 2);
+          if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
+            return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
+          }
+          const pagedFallback = makePaged(20, true);
+          return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
         } catch (err) {
           return buildActionableToolError(err, INSPECT_NAME);
         }
@@ -692,7 +707,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
           };
           sandboxMetaCache.set(loaded.spec, metadata);
         }
-        const queryResult = evaluateSandboxQuery(loaded.spec, code, { metadata });
+        const queryResult = await evaluateSandboxQuery(loaded.spec, code, { metadata });
         const value: unknown = queryResult.text === undefined
           ? { result: null, note: 'Query evaluated to undefined. Use an expression or add a return statement.' }
           : JSON.parse(queryResult.text);

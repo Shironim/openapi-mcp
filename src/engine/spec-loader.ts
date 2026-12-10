@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import { closeSync, constants, fstatSync, openSync, readSync, realpathSync, statSync } from 'node:fs';
 import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { isRecord } from './json.js';
+import { scanWorkspaceSpecs } from './spec-catalog.js';
 import { parseDocumentWithLocations, type SourceLocation } from './source-map.js';
 import type { SchemaUsageRef } from './schema-index.js';
 
@@ -152,12 +153,8 @@ export function resolveLocalSpecFile(
   }
 }
 
-const isMissing = isSpecFileMissingError;
-const resolveRoot = resolveSpecWorkspaceRoot;
-const resolveFile = resolveLocalSpecFile;
-
 function requireFile(target: string, root: string, base: string, rawRoot?: string) {
-  const location = resolveFile(target, root, base, rawRoot);
+  const location = resolveLocalSpecFile(target, root, base, rawRoot);
   if (location) return location;
   throw new Error(`SPEC_FILE_NOT_FOUND: File '${target}' does not exist inside workspace '${root}'.`);
 }
@@ -174,8 +171,17 @@ export function resolveSafeSpecPath(
 export function discoverSpec(root: string, rawRoot: string, explicitPath?: string): string {
   if (explicitPath?.trim()) return requireFile(explicitPath, root, root, rawRoot).canonical;
   for (const candidate of DEFAULT_SPEC_CANDIDATES) {
-    const location = resolveFile(candidate, root, root);
+    const location = resolveLocalSpecFile(candidate, root, root);
     if (location) return location.canonical;
+  }
+  const catalog = scanWorkspaceSpecs(root);
+  if (catalog.specPaths.length === 1) {
+    return requireFile(catalog.specPaths[0]!, root, root, rawRoot).canonical;
+  }
+  if (catalog.specPaths.length > 1) {
+    throw new Error(
+      `SPEC_NOT_FOUND: Multiple OpenAPI specs found in '${root}': ${catalog.specPaths.slice(0, 8).join(', ')}. Pass spec_path explicitly.`
+    );
   }
   throw new Error(
     `SPEC_NOT_FOUND: No OpenAPI spec in '${root}'. Checked: ${DEFAULT_SPEC_CANDIDATES.join(', ')}.`
@@ -183,16 +189,16 @@ export function discoverSpec(root: string, rawRoot: string, explicitPath?: strin
 }
 
 export function assertWorkspaceRoot(rootInput: string, allowedRootDir?: string): string {
-  const root = resolveRoot(rootInput);
+  const root = resolveSpecWorkspaceRoot(rootInput);
   if (allowedRootDir && allowedRootDir !== rootInput &&
-      !isPathInside(resolveRoot(allowedRootDir), root)) {
+      !isPathInside(resolveSpecWorkspaceRoot(allowedRootDir), root)) {
     throw new Error('PATH_TRAVERSAL_DENIED: Requested root is outside the configured workspace.');
   }
   return root;
 }
 
 export function findOpenApiSpecFile(rootDir: string, explicitPath?: string): string {
-  return discoverSpec(resolveRoot(rootDir), rootDir, explicitPath);
+  return discoverSpec(resolveSpecWorkspaceRoot(rootDir), rootDir, explicitPath);
 }
 
 export function readBoundedFileSnapshot(path: string, availableBytes: number, maxSpecBytes = resolveSpecLimits().maxSpecBytes): FileSnapshot {
@@ -454,7 +460,7 @@ export function createSpecNodeExpander(options: SubtreeExpanderOptions) {
       const fragment = hash < 0 ? '' : ref.slice(hash + 1);
       let targetFile = file;
       if (path) {
-        const location = resolveFile(path, root, dirname(file));
+        const location = resolveLocalSpecFile(path, root, dirname(file));
         if (!location) throw new MissingReferenceError(path, file);
         locations.set(location.candidate, location.canonical);
         targetFile = location.canonical;
@@ -522,7 +528,7 @@ export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpe
     let fresh = false;
     try {
       const locationsMatch = [...cached.locations].every(([alias, canonical]) =>
-        resolveFile(alias, root, root)?.canonical === canonical
+        resolveLocalSpecFile(alias, root, root)?.canonical === canonical
       );
       fresh = locationsMatch && cached.loaded.dependencies.every((dependency) => {
         // Fast-path O(1) stat check avoids re-reading and hashing unchanged files on every query.
@@ -534,7 +540,7 @@ export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpe
         return mtimeMs === dependency.mtimeMs && sha256 === dependency.sha256;
       });
     } catch (error) {
-      if (!isMissing(error) && !(error instanceof Error && error.message.startsWith('SPEC_CHANGED:'))) {
+      if (!isSpecFileMissingError(error) && !(error instanceof Error && error.message.startsWith('SPEC_CHANGED:'))) {
         throw error;
       }
       fresh = false;

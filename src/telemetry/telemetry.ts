@@ -23,6 +23,7 @@ export interface OpenApiToolCallEvent {
   };
   bloat_alert: boolean;
   empty_result?: boolean;
+  domain?: Record<string, unknown>;
   error?: {
     code?: string;
     message: string;
@@ -139,6 +140,15 @@ export class OpenApiTelemetry {
         ? (meta.errorMessage ?? combinedText.trim().split('\n')[0] ?? 'Tool failed').slice(0, 256)
         : undefined;
 
+      const sc = (response as { structuredContent?: Record<string, unknown> }).structuredContent;
+      const scSummary = sc?.summary && typeof sc.summary === 'object' ? (sc.summary as Record<string, unknown>) : undefined;
+      const domainSignals: Record<string, unknown> = {};
+      if (typeof scSummary?.breakingCount === 'number') domainSignals.breaking_count = scSummary.breakingCount;
+      if (typeof scSummary?.endpointsMissingErrorContracts === 'number') {
+        domainSignals.missing_error_contracts = scSummary.endpointsMissingErrorContracts;
+      }
+      if (sc?.truncatedByBudget === true) domainSignals.truncated_by_budget = true;
+
       const payload: OpenApiToolCallEvent = {
         timestamp: new Date().toISOString(),
         server: 'openapi-mcp',
@@ -159,6 +169,7 @@ export class OpenApiTelemetry {
         },
         bloat_alert: bloatAlert,
         ...(isEmpty ? { empty_result: true } : {}),
+        ...(Object.keys(domainSignals).length > 0 ? { domain: domainSignals } : {}),
         ...(isError
           ? {
               error: {
@@ -248,8 +259,8 @@ export class OpenApiTelemetry {
     }
     if (rawLines.length === 0) return emptySummary;
 
-    const events: OpenApiToolCallEvent[] = [];
-    for (const line of rawLines.slice(-limit)) {
+    const filteredEvents: OpenApiToolCallEvent[] = [];
+    for (const line of rawLines) {
       try {
         const parsed = JSON.parse(line) as OpenApiToolCallEvent;
         if (parsed.event !== 'tool_call_completed' && parsed.event !== 'tool_call_failed') continue;
@@ -258,12 +269,13 @@ export class OpenApiTelemetry {
           if (Number.isFinite(ms) && ms < cutoffMs) continue;
         }
         if (targetWorkspaceId && parsed.workspace_id !== targetWorkspaceId) continue;
-        events.push(parsed);
+        filteredEvents.push(parsed);
       } catch {
         // Ignore malformed lines.
       }
     }
 
+    const events = filteredEvents.slice(-limit);
     if (events.length === 0) return emptySummary;
 
     let successCount = 0;

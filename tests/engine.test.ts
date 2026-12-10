@@ -384,7 +384,7 @@ ApiError:
     expect((fourth.spec as any).info.version).toBe('2.0.0');
   });
 
-  it('keeps OpenAPI 3.1 assertions, resolves empty pointer keys, and preserves literal examples', () => {
+  it('keeps OpenAPI 3.1 assertions, resolves empty pointer keys, and preserves literal examples', async () => {
     const { root, write } = createWorkspace();
     write('values.json', JSON.stringify({ '': { type: 'string', minLength: 5 } }));
     const literal = { $ref: 'application-data' };
@@ -395,7 +395,7 @@ ApiError:
       } },
     }));
     const { spec } = loadOpenApiSpec({ rootDir: root });
-    expect(runSandboxQuery(spec, 'spec.components.schemas.Name').value).toEqual({
+    expect((await runSandboxQuery(spec, 'spec.components.schemas.Name')).value).toEqual({
       examples: [literal],
       description: 'Name',
       minLength: 1,
@@ -403,7 +403,7 @@ ApiError:
     });
   });
 
-  it('refreshes the cache when a reference symlink is retargeted within the workspace', () => {
+  it('refreshes the cache when a reference symlink is retargeted within the workspace', async () => {
     const { root, write } = createWorkspace();
     write('openapi.json', JSON.stringify({ openapi: '3.1.0', components: {
       schemas: { Example: { $ref: './current.json' } },
@@ -418,7 +418,7 @@ ApiError:
     const after = loadOpenApiSpec({ rootDir: root });
     expect(after.fromCache).toBe(false);
     expect(after.cacheKey).not.toBe(before.cacheKey);
-    expect(runSandboxQuery(after.spec, 'spec.components.schemas.Example.type').value).toBe('integer');
+    expect((await runSandboxQuery(after.spec, 'spec.components.schemas.Example.type')).value).toBe('integer');
   });
 });
 
@@ -459,7 +459,7 @@ describe('Core Engine — Index Builder, Read-Only Sandbox & Byte Budget', () =>
     expect(index.endpoints[1]?.operationId).toBe('createInvoice');
   });
 
-  it('executes valid read-only queries while blocking ambient globals, escapes, mutations, and infinite loops', () => {
+  it('executes valid read-only queries while blocking ambient globals, escapes, mutations, and infinite loops', async () => {
     const spec = Object.freeze({
       openapi: '3.1.0',
       info: Object.freeze({ title: 'Safe API', version: '1.0.0' }),
@@ -486,27 +486,27 @@ describe('Core Engine — Index Builder, Read-Only Sandbox & Byte Budget', () =>
     });
 
     // Expression query
-    const res1 = runSandboxQuery(spec, "Object.keys(spec.paths['/jobs'].post.responses)");
+    const res1 = await runSandboxQuery(spec, "Object.keys(spec.paths['/jobs'].post.responses)");
     expect(res1.value).toEqual(['202', '422']);
 
     // Arrow function query
-    const res2 = runSandboxQuery(spec, '(s) => s.info.title');
+    const res2 = await runSandboxQuery(spec, '(s) => s.info.title');
     expect(res2.value).toBe('Safe API');
 
     // Multi-statement query
-    const res3 = runSandboxQuery(
+    const res3 = await runSandboxQuery(
       spec,
       'const codes = Object.keys(spec.paths["/jobs"].post.responses); return codes.filter(c => c.startsWith("4"));'
     );
     expect(res3.value).toEqual(['422']);
 
     // Legitimate OpenAPI schema property names & regex filters matching blocked bare globals (.process / .import)
-    const res4 = runSandboxQuery(spec, 'spec.components.schemas.Job.properties');
+    const res4 = await runSandboxQuery(spec, 'spec.components.schemas.Job.properties');
     expect(res4.value).toEqual({
       process: { type: 'string' },
       import: { type: 'boolean' },
     });
-    const res5 = runSandboxQuery(
+    const res5 = await runSandboxQuery(
       spec,
       "Object.keys(spec.paths).filter(p => !/\\/import/.test(p))"
     );
@@ -526,26 +526,26 @@ describe('Core Engine — Index Builder, Read-Only Sandbox & Byte Budget', () =>
       'globalThis.process',
       'spec.__proto__',
     ]) {
-      expect(() => runSandboxQuery(spec, badCode)).toThrow(/SANDBOX_FORBIDDEN_API/);
+      await expect(runSandboxQuery(spec, badCode)).rejects.toThrow(/SANDBOX_FORBIDDEN_API/);
     }
 
     // Reject async/Promise results
-    expect(() => runSandboxQuery(spec, 'Promise.resolve(123)')).toThrow(/SANDBOX_ASYNC_FORBIDDEN/);
+    await expect(runSandboxQuery(spec, 'Promise.resolve(123)')).rejects.toThrow(/SANDBOX_ASYNC_FORBIDDEN/);
 
     // Mutation fails and never mutates original spec
-    expect(() => runSandboxQuery(spec, 'spec.info.title = "hacked"; return spec.info.title;')).toThrow(
+    await expect(runSandboxQuery(spec, 'spec.info.title = "hacked"; return spec.info.title;')).rejects.toThrow(
       /SANDBOX_RUNTIME_ERROR/
     );
     expect(spec.info.title).toBe('Safe API');
 
     // Infinite loop strictly terminated within timeout
     const t0 = performance.now();
-    expect(() => runSandboxQuery(spec, 'while (true) {}', { timeoutMs: 120 })).toThrow(
+    await expect(runSandboxQuery(spec, 'while (true) {}', { timeoutMs: 120 })).rejects.toThrow(
       /SANDBOX_TIMEOUT/
     );
     const elapsed = performance.now() - t0;
     expect(elapsed).toBeLessThan(1500);
-    expect(runSandboxQuery(spec, 'spec.info.title').value).toBe('Safe API');
+    expect((await runSandboxQuery(spec, 'spec.info.title')).value).toBe('Safe API');
   });
 
   it('enforces response byte budget with actionable narrowing hints when output is too large', () => {
@@ -576,17 +576,17 @@ describe('Core Engine — Index Builder, Read-Only Sandbox & Byte Budget', () =>
       expect(bigResult.byteLength).toBeGreaterThan(DEFAULT_MAX_BYTES);
       expect(bigResult.errorPayload.error).toBe('RESPONSE_BUDGET_EXCEEDED');
       expect(bigResult.errorPayload.summary.availableKeys).toEqual(['paths', 'components']);
-      expect(bigResult.errorPayload.hint).toContain('Narrow your openapi_query');
+      expect(bigResult.errorPayload.hint).toContain('Narrow your request');
       expect(bigResult.errorPayload.examples.length).toBeGreaterThan(0);
     }
   });
 
-  it('bounds guest result transfer and reads caller-owned documents fresh', () => {
+  it('bounds guest result transfer and reads caller-owned documents fresh', async () => {
     const spec = { info: { title: 'First' } };
-    expect(runSandboxQuery(spec, 'spec.info.title').value).toBe('First');
+    expect((await runSandboxQuery(spec, 'spec.info.title')).value).toBe('First');
     spec.info.title = 'Second';
-    expect(runSandboxQuery(spec, 'spec.info.title').value).toBe('Second');
-    expect(() => runSandboxQuery(spec, '"a".repeat(1100000)', { timeoutMs: 1000 })).toThrow(/SANDBOX_LIMIT/);
+    expect((await runSandboxQuery(spec, 'spec.info.title')).value).toBe('Second');
+    await expect(runSandboxQuery(spec, '"a".repeat(1100000)', { timeoutMs: 1000 })).rejects.toThrow(/SANDBOX_LIMIT/);
   });
 
   it('skips unreadable directories (EACCES) and default ignored folders during catalog scan', () => {
@@ -640,7 +640,7 @@ paths:
     expect(() => loadOpenApiSpec({ rootDir: root })).toThrow(/REF_FILE_NOT_FOUND/);
   });
 
-  it('tracks YAML source locations, schema index reverse references, security, and search filters', () => {
+  it('tracks YAML source locations, schema index reverse references, security, and search filters', async () => {
     const { root, write } = createWorkspace();
     write(
       'openapi.yml',
@@ -760,23 +760,23 @@ components:
     expect(generateSchemaExample({ type: 'object', properties: { self: '[Circular: #/Node]' } })).toEqual({ self: null });
 
     // Sandbox helpers parity
-    const helperRes = runSandboxQuery(loaded.spec, "helpers.example('GET', '/orders/{orderId}', '200')", {
+    const helperRes = (await runSandboxQuery(loaded.spec, "helpers.example('GET', '/orders/{orderId}', '200')", {
       metadata: { sourceLocations: loaded.sourceLocations, schemaUsages: loaded.schemaUsages },
-    }).value as any;
+    })).value as any;
     expect(helperRes.responses['200'].example.customer.email).toBe('user@example.com');
 
-    const refsRes = runSandboxQuery(loaded.spec, "helpers.schemaRefs('Customer')", {
+    const refsRes = (await runSandboxQuery(loaded.spec, "helpers.schemaRefs('Customer')", {
       metadata: { sourceLocations: loaded.sourceLocations, schemaUsages: loaded.schemaUsages },
-    }).value as any;
+    })).value as any;
     expect(refsRes).toEqual([{ method: 'GET', path: '/orders/{orderId}', section: 'response:200' }]);
 
-    const metaRes = runSandboxQuery(loaded.spec, 'helpers.meta()', {
+    const metaRes = (await runSandboxQuery(loaded.spec, 'helpers.meta()', {
       metadata: {
         sourceLocations: loaded.sourceLocations,
         schemaUsages: loaded.schemaUsages,
         specMeta: { specPath: 'openapi.yml', rootDir: '/repo', title: 'Test', version: '1.0.0', openapiVersion: '3.1.0' },
       },
-    }).value as any;
+    })).value as any;
     expect(metaRes).toEqual({
       specPath: 'openapi.yml',
       rootDir: '/repo',

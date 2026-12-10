@@ -21,6 +21,12 @@ import {
   type SpecLimits,
 } from './spec-loader.js';
 
+export interface CachedSubtreeEntry {
+  value: unknown;
+  nodeVisits: number;
+  expandedBytes: number;
+}
+
 export interface RawOpenApiDocument {
   entryPath: string;
   rootDir: string;
@@ -30,6 +36,7 @@ export interface RawOpenApiDocument {
   sourceLocations: Readonly<Record<string, SourceLocation>>;
   parseFile: (canonicalPath: string) => unknown;
   locations: Map<string, string>;
+  subtreeCache?: Map<string, CachedSubtreeEntry>;
   fromCache: boolean;
 }
 
@@ -50,17 +57,15 @@ interface CachedRawDoc {
   fileSourceLocations: Map<string, Map<string, SourceLocation>>;
   snapshots: Map<string, FileSnapshot>;
   locations: Map<string, string>;
+  subtreeCache: Map<string, CachedSubtreeEntry>;
 }
 
-const MAX_RAW_DOCS = 8;
 const MAX_SUBTREE_CACHE_ENTRIES = 64;
 
 const rawDocCache = new Map<string, CachedRawDoc>();
-const subtreeCache = new Map<string, { value: unknown; nodeVisits: number; expandedBytes: number }>();
 
 export function clearLazySpecCache(): void {
   rawDocCache.clear();
-  subtreeCache.clear();
 }
 
 /**
@@ -109,9 +114,6 @@ export function loadRawOpenApiDocument(options: LoadOpenApiSpecOptions = {}): Ra
       rawDocCache.set(cacheId, existing);
       return toHandle(existing, root, limits, true);
     }
-    for (const key of subtreeCache.keys()) {
-      if (key.startsWith(`${entry}\0`)) subtreeCache.delete(key);
-    }
   }
 
   const entrySnap = readBoundedFileSnapshot(entry, limits.maxSpecBytes, limits.maxSpecBytes);
@@ -124,6 +126,7 @@ export function loadRawOpenApiDocument(options: LoadOpenApiSpecOptions = {}): Ra
     fileSourceLocations: new Map(),
     snapshots: new Map([[entry, entrySnap]]),
     locations: new Map(),
+    subtreeCache: new Map(),
   };
 
   const parseSnapshot = (path: string, snap: FileSnapshot): unknown => {
@@ -146,8 +149,10 @@ export function loadRawOpenApiDocument(options: LoadOpenApiSpecOptions = {}): Ra
   state.schema31 = typeof entryDoc.openapi === 'string' && /^3\.(?:[1-9]|\d{2,})\./.test(entryDoc.openapi);
 
   rawDocCache.set(cacheId, state);
-  if (rawDocCache.size > MAX_RAW_DOCS) {
-    rawDocCache.delete(rawDocCache.keys().next().value!);
+  while (rawDocCache.size > limits.maxCachedSpecs) {
+    const oldestKey = rawDocCache.keys().next().value;
+    if (oldestKey === undefined) break;
+    rawDocCache.delete(oldestKey);
   }
 
   return toHandle(state, root, limits, false);
@@ -194,6 +199,7 @@ function toHandle(
     sourceLocations,
     parseFile,
     locations: state.locations,
+    subtreeCache: state.subtreeCache,
     fromCache,
   };
 }
@@ -328,11 +334,11 @@ export function expandPointerSubtree(
   limits: SpecLimits = resolveSpecLimits()
 ): LazySubtreeExpandResult {
   const normalizedPointer = pointer === '/' ? '' : pointer.startsWith('#') ? pointer.slice(1) : pointer;
-  const cacheKey = `${rawDoc.entryPath}\0${rawDoc.entryFingerprint.sha256}\0${normalizedPointer}`;
-  const cached = subtreeCache.get(cacheKey);
-  if (cached) {
-    subtreeCache.delete(cacheKey);
-    subtreeCache.set(cacheKey, cached);
+  const docSubtreeCache = rawDoc.subtreeCache;
+  const cached = docSubtreeCache?.get(normalizedPointer);
+  if (cached && docSubtreeCache) {
+    docSubtreeCache.delete(normalizedPointer);
+    docSubtreeCache.set(normalizedPointer, cached);
     return { pointer: normalizedPointer, ...cached, fromCache: true };
   }
 
@@ -359,9 +365,12 @@ export function expandPointerSubtree(
   const stats = expander.getStats();
   const entry = { value, nodeVisits: stats.nodeVisits, expandedBytes: stats.expandedBytes };
 
-  subtreeCache.set(cacheKey, entry);
-  if (subtreeCache.size > MAX_SUBTREE_CACHE_ENTRIES) {
-    subtreeCache.delete(subtreeCache.keys().next().value!);
+  if (docSubtreeCache) {
+    docSubtreeCache.set(normalizedPointer, entry);
+    if (docSubtreeCache.size > MAX_SUBTREE_CACHE_ENTRIES) {
+      const oldestKey = docSubtreeCache.keys().next().value;
+      if (oldestKey !== undefined) docSubtreeCache.delete(oldestKey);
+    }
   }
 
   return {

@@ -2,7 +2,7 @@ import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
 import * as fs from 'node:fs';
 import * as path from 'node:path';
-import { OPENAPI_MCP_VERSION } from '../mcp/server.js';
+import { OPENAPI_MCP_VERSION } from '../version.js';
 
 export type InstallChannel = 'standalone' | 'bun-global' | 'npm-global';
 
@@ -37,6 +37,7 @@ export interface SelfUpdateDeps {
 const PACKAGE_NAME = '@dimassetoid/openapi-mcp';
 const GITHUB_REPO = 'Shironim/openapi-mcp';
 const BINARY_PREFIX = 'openapi-mcp';
+const VALID_VERSION_RE = /^\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
 
 export function normalizeVersion(raw: string): string {
   return raw.trim().replace(/^v/, '');
@@ -213,6 +214,9 @@ export async function runOpenApiMcpUpdate(
 
   if (!targetVersion) {
     throw new Error(`Unable to resolve latest version for ${PACKAGE_NAME} (${channel}).`);
+  }
+  if (!VALID_VERSION_RE.test(targetVersion)) {
+    throw new Error(`Invalid version format '${targetVersion}'. Expected semver (e.g. 1.2.3 or v1.2.3).`);
   }
 
   const updateAvailable = requestedVersion

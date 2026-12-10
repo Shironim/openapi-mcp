@@ -11,7 +11,6 @@ import {
   loadRawOpenApiDocument,
 } from '../src/engine/lazy-expander.js';
 import { diagnoseOpenApiSpec } from '../src/engine/spec-diagnostics.js';
-import { diffOpenApiSpecs } from '../src/engine/spec-diff.js';
 import { createOpenApiMcpServer } from '../src/mcp/server.js';
 
 const tempDirs: string[] = [];
@@ -29,7 +28,7 @@ afterEach(() => {
   }
 });
 
-describe('openapi-mcp P0 audit regressions', () => {
+describe('OpenAPI Diagnostics & Lazy Cache Invariants', () => {
   it('diagnoseOpenApiSpec never drops fatal errors when 200+ warnings precede them', () => {
     const dir = createTempDir('openapi-diag-trunc-');
     const paths: Record<string, unknown> = {};
@@ -175,51 +174,68 @@ describe('openapi-mcp P0 audit regressions', () => {
     expect(JSON.stringify(sub2.value)).toContain('Updated list v2');
   });
 
-  it('diffOpenApiSpecs detects breaking response schema changes in Swagger 2.0 specs', () => {
-    const base = {
-      swagger: '2.0',
-      info: { title: 'Legacy', version: '1.0.0' },
-      paths: {
-        '/products': {
-          get: {
-            responses: {
-              '200': {
-                description: 'OK',
-                schema: {
-                  type: 'object',
-                  required: ['id', 'inStock'],
-                  properties: { id: { type: 'string' }, inStock: { type: 'boolean' } },
-                },
-              },
-            },
-          },
-        },
-      },
-    };
-    const target = {
-      swagger: '2.0',
-      info: { title: 'Legacy', version: '2.0.0' },
-      paths: {
-        '/products': {
-          get: {
-            responses: {
-              '200': {
-                description: 'OK',
-                schema: {
-                  type: 'object',
-                  required: ['id'],
-                  properties: { id: { type: 'string' } },
-                },
-              },
-            },
-          },
-        },
-      },
-    };
+  it('invalidates subtreeCache when rawDocCache evicts an entry and its external $ref changes while evicted', () => {
+    const prevMaxCached = process.env.OPENAPI_MCP_MAX_CACHED_SPECS;
+    process.env.OPENAPI_MCP_MAX_CACHED_SPECS = '1';
+    try {
+      clearLazySpecCache();
+      const dirA = createTempDir('openapi-evict-a-');
+      const dirB = createTempDir('openapi-evict-b-');
+      const extPath = join(dirA, 'ext.json');
 
-    const report = diffOpenApiSpecs(base, target);
-    expect(report.hasBreakingChanges).toBe(true);
-    expect(report.breaking.map((b) => b.code)).toContain('RESPONSE_PROPERTY_REMOVED');
+      writeFileSync(extPath, JSON.stringify({ Item: { type: 'string', description: 'v1-ext' } }));
+      writeFileSync(
+        join(dirA, 'openapi.json'),
+        JSON.stringify({
+          openapi: '3.1.0',
+          info: { title: 'Spec A', version: '1.0.0' },
+          paths: {
+            '/items': {
+              get: {
+                responses: {
+                  '200': {
+                    description: 'OK',
+                    content: { 'application/json': { schema: { $ref: './ext.json#/Item' } } },
+                  },
+                },
+              },
+            },
+          },
+        }),
+      );
+      writeFileSync(
+        join(dirB, 'openapi.json'),
+        JSON.stringify({
+          openapi: '3.1.0',
+          info: { title: 'Spec B', version: '1.0.0' },
+          paths: {},
+        }),
+      );
+
+      // Load Spec A and populate its subtreeCache
+      const rawA1 = loadRawOpenApiDocument({ rootDir: dirA });
+      const subA1 = expandPointerSubtree(rawA1, '/paths/~1items');
+      expect(JSON.stringify(subA1.value)).toContain('v1-ext');
+
+      // Evict Spec A by loading Spec B with maxCachedSpecs=1
+      loadRawOpenApiDocument({ rootDir: dirB });
+
+      // Modify Spec A's external $ref while Spec A is evicted (entry file untouched)
+      writeFileSync(extPath, JSON.stringify({ Item: { type: 'string', description: 'v2-ext-after-evict' } }));
+      const future = new Date(Date.now() + 5_000);
+      utimesSync(extPath, future, future);
+
+      // Reload Spec A — must NOT serve stale subtree from before eviction
+      const rawA2 = loadRawOpenApiDocument({ rootDir: dirA });
+      expect(rawA2.fromCache).toBe(false);
+      const subA2 = expandPointerSubtree(rawA2, '/paths/~1items');
+      expect(subA2.fromCache).toBe(false);
+      expect(JSON.stringify(subA2.value)).toContain('v2-ext-after-evict');
+    } finally {
+      if (prevMaxCached === undefined) delete process.env.OPENAPI_MCP_MAX_CACHED_SPECS;
+      else process.env.OPENAPI_MCP_MAX_CACHED_SPECS = prevMaxCached;
+      clearLazySpecCache();
+    }
   });
 
   it('MCP server does not write telemetry logs under an untrusted rejected root', async () => {

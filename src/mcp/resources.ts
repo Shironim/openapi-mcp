@@ -17,6 +17,7 @@ import {
   searchSchemas,
   type LoadedOpenApiSpec,
 } from '../engine/index.js';
+import { resolveEffectiveDefaultSpec } from './spec-selection.js';
 
 const INDEX_URI = 'openapi://endpoints/index';
 const SEARCH_URI = 'openapi://endpoints/search';
@@ -223,20 +224,9 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
 
     try {
       if (isDiagnostics) {
-        let effectiveSpec = selected.spec_path;
-        if (effectiveSpec === undefined && ctx.defaultSpec) {
-          if (!selected.root) {
-            effectiveSpec = ctx.defaultSpec;
-          } else {
-            try {
-              if (assertWorkspaceRoot(selected.root, ctx.configuredRoot) === assertWorkspaceRoot(defaultRoot, ctx.configuredRoot)) {
-                effectiveSpec = ctx.defaultSpec;
-              }
-            } catch {
-              // Let diagnoseOpenApiSpec surface PATH_TRAVERSAL_DENIED / WORKSPACE_NOT_FOUND
-            }
-          }
-        }
+        const effectiveSpec =
+          selected.spec_path ??
+          resolveEffectiveDefaultSpec(selected.root, defaultRoot, ctx.defaultSpec, ctx.configuredRoot);
         const report = diagnoseOpenApiSpec({
           rootDir: targetRoot,
           specPath: effectiveSpec,

@@ -53,15 +53,20 @@ function buildPreviewSnippet(text: string, maxChars: number): string {
  * Enforces a strict UTF-8 byte budget on serialized query results.
  * When exceeded, returns a compact diagnostic payload with available keys and actionable narrowing hints.
  */
-export function enforceByteBudget(data: unknown, maxBytes = DEFAULT_MAX_BYTES): BudgetCheckResult {
+export function enforceByteBudget(
+  data: unknown,
+  maxBytes = DEFAULT_MAX_BYTES,
+  toolName?: string
+): BudgetCheckResult {
   const normalized = data === undefined ? null : data;
-  return enforceSerializedByteBudget(normalized, JSON.stringify(normalized, null, 2) ?? 'null', maxBytes);
+  return enforceSerializedByteBudget(normalized, JSON.stringify(normalized, null, 2) ?? 'null', maxBytes, toolName);
 }
 
 export function enforceSerializedByteBudget(
   normalized: unknown,
   jsonText: string,
-  maxBytes = DEFAULT_MAX_BYTES
+  maxBytes = DEFAULT_MAX_BYTES,
+  toolName?: string
 ): BudgetCheckResult {
   const effectiveMaxBytes =
     typeof maxBytes === 'number' && Number.isFinite(maxBytes) && maxBytes > 0
@@ -120,6 +125,23 @@ export function enforceSerializedByteBudget(
       ? ` Available keys include: ${summary.availableKeys.slice(0, 8).join(', ')}.`
       : '';
 
+  const examples =
+    toolName === 'openapi_diagnostics'
+      ? [
+          'openapi_diagnostics({ spec_path: "openapi.yml", max_bytes: 32768 })',
+          'openapi_inspect({ target: "endpoints", missingErrorContracts: true, limit: 20 })',
+        ]
+      : toolName === 'openapi_inspect'
+        ? [
+            'openapi_inspect({ target: "endpoints", q: "orders", limit: 20 })',
+            'openapi_inspect({ target: "schemas", q: "User", limit: 20 })',
+          ]
+        : [
+            "Object.keys(spec.paths ?? {})",
+            "spec.paths['/users']?.get?.responses",
+            "Object.keys(spec.components?.schemas ?? {})",
+          ];
+
   const errorPayload: BudgetExceededPayload = {
     error: 'RESPONSE_BUDGET_EXCEEDED',
     truncated: true,
@@ -127,13 +149,9 @@ export function enforceSerializedByteBudget(
     maxBytes: effectiveMaxBytes,
     summary,
     hint:
-      `Query output (${byteLength} bytes) exceeds the ${effectiveMaxBytes}-byte response budget.${keySuggestion} ` +
-      `Narrow your openapi_query to a specific path, HTTP method, response status code, or schema—or pass a larger max_bytes.`,
-    examples: [
-      "Object.keys(spec.paths ?? {})",
-      "spec.paths['/users']?.get?.responses",
-      "Object.keys(spec.components?.schemas ?? {})",
-    ],
+      `Output (${byteLength} bytes) exceeds the ${effectiveMaxBytes}-byte response budget.${keySuggestion} ` +
+      `Narrow your ${toolName ?? 'request'} to a specific path, HTTP method, response status code, or schema—or pass a larger max_bytes.`,
+    examples,
   };
 
   return {

@@ -11,12 +11,18 @@ import {
   expandPointerSubtree,
   loadRawOpenApiDocument,
 } from '../src/engine/lazy-expander.js';
+import {
+  generateOperationExamples,
+  generateSchemaExample,
+  getMergedOperation,
+} from '../src/engine/example-generator.js';
 import { runSandboxQuery } from '../src/engine/query-sandbox.js';
 import { diagnoseOpenApiSpec } from '../src/engine/spec-diagnostics.js';
 import { diffOpenApiSpecs } from '../src/engine/spec-diff.js';
 import { clearSpecCache } from '../src/engine/spec-loader.js';
 import { runOpenApiMcpUpdate } from '../src/cli/update.js';
 import { createOpenApiMcpServer } from '../src/mcp/server.js';
+import { OpenApiTelemetry, computeOpenApiWorkspaceIdentity } from '../src/telemetry/telemetry.js';
 
 const PROJECT_ROOT = resolve(import.meta.dir, '..');
 const tempDirs: string[] = [];
@@ -49,7 +55,7 @@ afterEach(() => {
   }
 });
 
-describe('openapi-mcp P1 audit regressions', () => {
+describe('OpenAPI Runtime, Sandbox & Boundary Guards', () => {
   it('expandPointerSubtree traverses external $ref pathItems and resolves nested relative $refs against the target file', () => {
     const dir = createTempDir('openapi-p1-lazy-');
     mkdirSync(join(dir, 'paths'), { recursive: true });
@@ -435,7 +441,7 @@ describe('openapi-mcp P1 audit regressions', () => {
     }
   });
 
-  it('query sandbox helpers guard against Object.prototype key leakage', () => {
+  it('query sandbox helpers guard against Object.prototype key leakage', async () => {
     const spec = {
       openapi: '3.1.0',
       info: { title: 'Proto', version: '1.0' },
@@ -461,14 +467,14 @@ describe('openapi-mcp P1 audit regressions', () => {
       },
     };
 
-    expect(runSandboxQuery(spec, "helpers.schemaRefs('toString')", { metadata }).value).toEqual([]);
-    expect(runSandboxQuery(spec, "helpers.schemaRefs('constructor')", { metadata }).value).toEqual([]);
-    expect(runSandboxQuery(spec, "helpers.schemaRefs('valueOf')", { metadata }).value).toEqual([]);
-    expect(runSandboxQuery(spec, "helpers.schemaRefs('Order')", { metadata }).value).toHaveLength(1);
+    expect((await runSandboxQuery(spec, "helpers.schemaRefs('toString')", { metadata })).value).toEqual([]);
+    expect((await runSandboxQuery(spec, "helpers.schemaRefs('constructor')", { metadata })).value).toEqual([]);
+    expect((await runSandboxQuery(spec, "helpers.schemaRefs('valueOf')", { metadata })).value).toEqual([]);
+    expect((await runSandboxQuery(spec, "helpers.schemaRefs('Order')", { metadata })).value).toHaveLength(1);
 
-    expect(runSandboxQuery(spec, "helpers.op('GET', 'toString')", { metadata }).value).toBeNull();
-    expect(runSandboxQuery(spec, "helpers.op('toString', '/orders')", { metadata }).value).toBeNull();
-    expect(runSandboxQuery(spec, "helpers.example('GET', '/orders', 'toString')", { metadata }).value).toEqual({
+    expect((await runSandboxQuery(spec, "helpers.op('GET', 'toString')", { metadata })).value).toBeNull();
+    expect((await runSandboxQuery(spec, "helpers.op('toString', '/orders')", { metadata })).value).toBeNull();
+    expect((await runSandboxQuery(spec, "helpers.example('GET', '/orders', 'toString')", { metadata })).value).toEqual({
       method: 'GET',
       path: '/orders',
       responses: {},
@@ -747,5 +753,201 @@ paths:
       process.chdir(origCwd);
       await Promise.allSettled([stalledClient.close(), stalledServer.close()]);
     }
+  });
+
+  it('telemetry.getSummary filters by days and workspace before slicing limit', () => {
+    const dir = createTempDir('openapi-telemetry-filter-');
+    const wsA = createTempDir('openapi-ws-a-');
+    const wsB = createTempDir('openapi-ws-b-');
+    const logPath = join(dir, 'openapi-mcp.log');
+    const idA = computeOpenApiWorkspaceIdentity(wsA).workspace_id;
+    const idB = computeOpenApiWorkspaceIdentity(wsB).workspace_id;
+    const nowIso = new Date().toISOString();
+    const oldIso = new Date(Date.now() - 10 * 24 * 60 * 60 * 1000).toISOString();
+
+    const makeEvent = (workspace_id: string, timestamp: string, duration_ms: number) =>
+      JSON.stringify({
+        event: 'tool_call_completed',
+        tool: 'openapi_query',
+        workspace_id,
+        timestamp,
+        duration_ms,
+        metrics: { bytes_out: 100 },
+      });
+
+    // Put wsA's recent events BEFORE wsB's events, so slicing -limit before filtering would drop wsA
+    const lines = [
+      makeEvent(idA, oldIso, 50),
+      makeEvent(idA, nowIso, 10),
+      makeEvent(idA, nowIso, 20),
+      makeEvent(idB, nowIso, 30),
+      makeEvent(idB, nowIso, 40),
+      makeEvent(idB, nowIso, 50),
+    ];
+    writeFileSync(logPath, `${lines.join('\n')}\n`);
+
+    const prevLogPath = process.env.OPENAPI_MCP_LOG_PATH;
+    process.env.OPENAPI_MCP_LOG_PATH = logPath;
+    try {
+      const summary = OpenApiTelemetry.getSummary({
+        filterWorkspace: wsA,
+        days: 1,
+        limit: 2,
+      });
+      expect(summary.totalCalls).toBe(2);
+      expect(summary.avgDurationMs).toBe(15);
+    } finally {
+      if (prevLogPath === undefined) delete process.env.OPENAPI_MCP_LOG_PATH;
+      else process.env.OPENAPI_MCP_LOG_PATH = prevLogPath;
+    }
+  });
+
+  it('runOpenApiMcpUpdate rejects invalid version formats before constructing download URLs', async () => {
+    let fetched = false;
+    const fakeFetch = (async () => {
+      fetched = true;
+      return new Response('should not be called', { status: 200 });
+    }) as unknown as typeof fetch;
+
+    for (const badVersion of ['../evil', '1.0.0/../../x', '1.0.0?foo=bar', 'not-a-semver', 'v1.2']) {
+      await expect(
+        runOpenApiMcpUpdate(
+          { version: badVersion, check: false },
+          {
+            execPath: '/usr/local/bin/openapi-mcp',
+            entryPath: '/$bunfs/root/openapi-mcp',
+            fetchFn: fakeFetch,
+          }
+        )
+      ).rejects.toThrow(/Invalid version format/);
+    }
+    expect(fetched).toBe(false);
+  });
+
+  it('host example-generator and QuickJS guest helpers produce identical output (including non-string tags)', async () => {
+    const spec: Record<string, unknown> = {
+      openapi: '3.1.0',
+      info: { title: 'Parity Spec', version: '1.0.0' },
+      security: [{ bearerAuth: [] }],
+      paths: {
+        '/orders/{id}': {
+          parameters: [
+            { name: 'id', in: 'path', required: true, schema: { type: 'string', format: 'uuid' } },
+            { name: 'trace', in: 'header', schema: { type: 'string' } },
+          ],
+          post: {
+            operationId: 'createOrder',
+            summary: 'Create order',
+            tags: ['orders', 42, null, { bad: true }, 'billing'],
+            deprecated: true,
+            parameters: [
+              { name: 'trace', in: 'header', required: true, schema: { type: 'string', minLength: 10 } },
+            ],
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    allOf: [
+                      {
+                        type: 'object',
+                        properties: {
+                          id: { type: 'string', format: 'uuid', readOnly: true },
+                          secret: { type: 'string', writeOnly: true, minLength: 8 },
+                          email: { type: 'string', format: 'email' },
+                          qty: { type: 'integer', exclusiveMinimum: 2, maximum: 10 },
+                        },
+                      },
+                      {
+                        type: 'object',
+                        properties: {
+                          note: { anyOf: [{ type: 'null' }, { type: 'string', default: 'rush' }] },
+                          tuple: { type: 'array', prefixItems: [{ type: 'boolean' }, { type: 'number', minimum: 1.5 }] },
+                          self: '[Circular: #/components/schemas/Order]',
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            },
+            responses: {
+              '201': {
+                content: {
+                  'application/vnd.api+json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        id: { type: 'string', format: 'uuid', readOnly: true },
+                        secret: { type: 'string', writeOnly: true },
+                        createdAt: { type: 'string', format: 'date-time' },
+                        items: { type: 'array', minItems: 2, items: { type: 'string', enum: ['a', 'b'] } },
+                      },
+                    },
+                  },
+                },
+              },
+              '400': {
+                content: {
+                  'application/json': {
+                    example: { error: 'bad_request' },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    };
+
+    const sourceLocations = {
+      '/paths/~1orders~1{id}/post': { file: 'openapi.yaml', line: 12, col: 5 },
+    };
+
+    const hostOp = getMergedOperation(spec, 'post', '/orders/{id}', sourceLocations);
+    const guestOp = (
+      await runSandboxQuery(spec, 'helpers.op("post", "/orders/{id}")', {
+        metadata: { sourceLocations },
+      })
+    ).value;
+    expect(guestOp).toEqual(hostOp);
+    expect(hostOp?.tags).toEqual(['orders', 'billing']);
+
+    const hostExamples = generateOperationExamples(spec, 'POST', '/orders/{id}');
+    const guestExamples = (
+      await runSandboxQuery(spec, 'helpers.example("POST", "/orders/{id}")')
+    ).value;
+    expect(guestExamples).toEqual(hostExamples);
+
+    const hostSingleStatus = generateOperationExamples(spec, 'POST', '/orders/{id}', '201');
+    const guestSingleStatus = (
+      await runSandboxQuery(spec, 'helpers.example("POST", "/orders/{id}", "201")')
+    ).value;
+    expect(guestSingleStatus).toEqual(hostSingleStatus);
+
+    const standaloneSchema = {
+      type: ['null', 'object'],
+      properties: {
+        ro: { type: 'string', readOnly: true },
+        wo: { type: 'string', writeOnly: true },
+        ip: { type: 'string', format: 'ipv4' },
+      },
+    };
+    const opts = { includeReadOnly: false, includeWriteOnly: true };
+    const hostSchemaEx = generateSchemaExample(standaloneSchema, opts);
+    const guestSchemaEx = (
+      await runSandboxQuery(
+        spec,
+        `helpers.example(${JSON.stringify(standaloneSchema)}, ${JSON.stringify(opts)})`
+      )
+    ).value;
+    expect(guestSchemaEx).toEqual(hostSchemaEx);
+  });
+
+  it('keeps defaulted offset optional in openapi_inspect inputSchema', async () => {
+    const { OPENAPI_TOOLS } = await import('../src/mcp/server.js');
+    const inspectTool = OPENAPI_TOOLS.find((t) => t.name === 'openapi_inspect');
+    expect(inspectTool).toBeDefined();
+    const required = (inspectTool?.inputSchema as { required?: string[] } | undefined)?.required ?? [];
+    expect(required).not.toContain('offset');
   });
 });
