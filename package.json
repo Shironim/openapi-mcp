@@ -1,6 +1,6 @@
 {
   "name": "@dimassetoid/openapi-mcp",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "description": "Local Code Mode MCP server and reusable OpenAPI engine for AI coding agents",
   "publishConfig": {
     "access": "public"
@@ -65,7 +65,7 @@
   },
   "dependencies": {
     "@jitl/quickjs-singlefile-cjs-release-sync": "0.32.0",
-    "@modelcontextprotocol/sdk": "^1.6.0",
+    "@modelcontextprotocol/sdk": "^1.30.0",
     "acorn": "8.19.0",
     "quickjs-emscripten-core": "0.32.0",
     "yaml": "^2.7.0",
