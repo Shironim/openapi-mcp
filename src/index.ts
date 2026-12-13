@@ -422,10 +422,8 @@ export async function runStdioServer(options: OpenApiMcpServerOptions = {}): Pro
   process.on('SIGINT', () => void shutdown('SIGINT', 0));
   process.on('SIGTERM', () => void shutdown('SIGTERM', 0));
 
-  transport.onclose = () => void shutdown('transport:close', 0);
   server.onclose = () => void shutdown('server:close', 0);
-
-  transport.onerror = (err: unknown) => {
+  server.onerror = (err: unknown) => {
     const message = err instanceof Error ? err.message : String(err);
     writeStderr(`[openapi-mcp] Transport error: ${message}`);
   };
