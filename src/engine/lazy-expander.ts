@@ -171,11 +171,11 @@ function toHandle(
       throw new Error(`SPEC_LIMIT: At most ${limits.maxSpecFiles} source files are supported.`);
     }
     const snap = readBoundedFileSnapshot(canonicalPath, limits.maxSpecBytes - usedBytes, limits.maxSpecBytes);
-    usedBytes += snap.size;
-    state.snapshots.set(canonicalPath, snap);
     try {
       const relFile = relative(root, canonicalPath).replace(/\\/g, '/');
       const parsed = parseDocumentWithLocations(snap.content, relFile);
+      usedBytes += snap.size;
+      state.snapshots.set(canonicalPath, snap);
       state.parsedFiles.set(canonicalPath, parsed.value);
       state.fileSourceLocations.set(canonicalPath, parsed.locations);
       return parsed.value;

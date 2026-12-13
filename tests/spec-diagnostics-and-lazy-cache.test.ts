@@ -11,6 +11,7 @@ import {
   loadRawOpenApiDocument,
 } from '../src/engine/lazy-expander.js';
 import { diagnoseOpenApiSpec } from '../src/engine/spec-diagnostics.js';
+import { clearSpecCache, loadOpenApiSpec } from '../src/engine/spec-loader.js';
 import { createOpenApiMcpServer } from '../src/mcp/server.js';
 
 const tempDirs: string[] = [];
@@ -266,5 +267,64 @@ describe('OpenAPI Diagnostics & Lazy Cache Invariants', () => {
       await client.close();
       await server.close();
     }
+  });
+
+  it('does not double-count usedBytes or pollute snapshots when lazy parseFile fails', () => {
+    const prevMaxFiles = process.env.OPENAPI_MCP_MAX_SPEC_FILES;
+    process.env.OPENAPI_MCP_MAX_SPEC_FILES = '2';
+    try {
+      const dir = createTempDir('openapi-lazy-parse-err-');
+      const entryPath = join(dir, 'openapi.json');
+      const badRefPath = join(dir, 'bad.json');
+
+      const entryContent = JSON.stringify({
+        openapi: '3.1.0',
+        info: { title: 'Budget Test', version: '1.0.0' },
+        paths: {},
+      });
+      const badContent = '{ invalid json ' + 'x'.repeat(200);
+      const fixedContent = JSON.stringify({ ok: true, pad: 'y'.repeat(180) });
+
+      writeFileSync(entryPath, entryContent);
+      writeFileSync(badRefPath, badContent);
+
+      const raw = loadRawOpenApiDocument({ rootDir: dir });
+
+      expect(() => raw.parseFile(badRefPath)).toThrow(/SPEC_PARSE_ERROR/);
+      expect(() => raw.parseFile(badRefPath)).toThrow(/SPEC_PARSE_ERROR/);
+
+      // Fixing the file and retrying must succeed without hitting SPEC_LIMIT from leaked snapshots.
+      writeFileSync(badRefPath, fixedContent);
+      expect(raw.parseFile(badRefPath)).toEqual({ ok: true, pad: 'y'.repeat(180) });
+    } finally {
+      if (prevMaxFiles === undefined) delete process.env.OPENAPI_MCP_MAX_SPEC_FILES;
+      else process.env.OPENAPI_MCP_MAX_SPEC_FILES = prevMaxFiles;
+      clearLazySpecCache();
+    }
+  });
+
+  it('rescues spec-loader cache via sha256 when mtime changes without content changes', () => {
+    clearSpecCache();
+    const dir = createTempDir('openapi-sha256-rescue-');
+    const specPath = join(dir, 'openapi.json');
+    writeFileSync(
+      specPath,
+      JSON.stringify({
+        openapi: '3.1.0',
+        info: { title: 'Cache Rescue', version: '1.0.0' },
+        paths: { '/ping': { get: { responses: { '200': { description: 'OK' } } } } },
+      }),
+    );
+
+    const first = loadOpenApiSpec({ rootDir: dir });
+    expect(first.fromCache).toBe(false);
+
+    // Bump mtime without modifying file content.
+    const future = new Date(Date.now() + 10_000);
+    utimesSync(specPath, future, future);
+
+    const second = loadOpenApiSpec({ rootDir: dir });
+    expect(second.fromCache).toBe(true);
+    clearSpecCache();
   });
 });

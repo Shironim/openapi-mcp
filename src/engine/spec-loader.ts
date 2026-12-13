@@ -536,8 +536,8 @@ export function loadOpenApiSpec(options: LoadOpenApiSpecOptions = {}): LoadedOpe
         if (st.mtimeMs === dependency.mtimeMs && st.ctimeMs === dependency.ctimeMs && st.size === dependency.size) {
           return true;
         }
-        const { mtimeMs, sha256 } = snapshot(dependency.filePath).fingerprint;
-        return mtimeMs === dependency.mtimeMs && sha256 === dependency.sha256;
+        const { sha256 } = snapshot(dependency.filePath).fingerprint;
+        return sha256 === dependency.sha256;
       });
     } catch (error) {
       if (!isSpecFileMissingError(error) && !(error instanceof Error && error.message.startsWith('SPEC_CHANGED:'))) {
