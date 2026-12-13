@@ -111,4 +111,50 @@ describe('OpenAPI Spec Diff Contract', () => {
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('detects added request media types and response statuses that match Object.prototype keys', () => {
+    const base = {
+      openapi: '3.1.0',
+      info: { title: 'Demo', version: '1.0.0' },
+      paths: {
+        '/items': {
+          post: {
+            requestBody: {
+              content: {
+                'application/json': { schema: { type: 'object' } },
+              },
+            },
+            responses: {
+              '200': { description: 'OK' },
+            },
+          },
+        },
+      },
+    };
+    const target = {
+      openapi: '3.1.0',
+      info: { title: 'Demo', version: '1.0.0' },
+      paths: {
+        '/items': {
+          post: {
+            requestBody: {
+              content: {
+                'application/json': { schema: { type: 'object' } },
+                toString: { schema: { type: 'string' } },
+              },
+            },
+            responses: {
+              '200': { description: 'OK' },
+              constructor: { description: 'Custom' },
+            },
+          },
+        },
+      },
+    };
+
+    const report = diffOpenApiSpecs(base, target);
+    const nonBreakingCodes = report.nonBreaking.map((c) => c.code);
+    expect(nonBreakingCodes).toContain('REQUEST_MEDIA_TYPE_ADDED');
+    expect(nonBreakingCodes).toContain('RESPONSE_STATUS_ADDED');
+  });
 });

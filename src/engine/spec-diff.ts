@@ -160,6 +160,132 @@ function mergeObjectShape(schema: unknown, depth = 0): {
   return { properties, required };
 }
 
+function unionBranchSignature(schema: unknown): string {
+  const info = inspectSchema(schema);
+  if (info.coreType === 'object' && isRecord(info.effectiveSchema)) {
+    const shape = mergeObjectShape(info.effectiveSchema);
+    const props = [...shape.properties.keys()].sort().join(',');
+    const req = [...shape.required].sort().join(',');
+    return `object{${props}|req:${req}}`;
+  }
+  if (isRecord(info.effectiveSchema) && Array.isArray(info.effectiveSchema.enum)) {
+    const vals = info.effectiveSchema.enum.map((v) => JSON.stringify(v)).sort().join(',');
+    return `${info.coreType}:enum[${vals}]`;
+  }
+  return info.nullable ? `${info.coreType}|null` : info.coreType;
+}
+
+function diffValidationConstraints(
+  effBase: Record<string, unknown>,
+  effTarget: Record<string, unknown>,
+  direction: 'request' | 'response',
+  endpoint: string,
+  loc: string,
+  record: (change: SpecDiffChange) => void
+): void {
+  const recordConstraint = (tightened: boolean, name: string, detail: string) => {
+    const isBreaking = direction === 'request' ? tightened : !tightened;
+    const code =
+      direction === 'request'
+        ? tightened
+          ? 'REQUEST_CONSTRAINT_TIGHTENED'
+          : 'REQUEST_CONSTRAINT_RELAXED'
+        : tightened
+          ? 'RESPONSE_CONSTRAINT_TIGHTENED'
+          : 'RESPONSE_CONSTRAINT_RELAXED';
+    record({
+      classification: isBreaking ? 'breaking' : 'non_breaking',
+      code,
+      endpoint,
+      location: loc,
+      message: `${direction} schema constraint '${name}' at '${loc}' ${detail}.`,
+    });
+  };
+
+  // Lower-bound numeric constraints: adding or increasing tightens; removing or decreasing relaxes.
+  for (const key of ['minLength', 'minimum', 'minItems'] as const) {
+    const b = typeof effBase[key] === 'number' ? effBase[key] : undefined;
+    const t = typeof effTarget[key] === 'number' ? effTarget[key] : undefined;
+    if (b === t) continue;
+    if (b === undefined && t !== undefined) {
+      recordConstraint(true, key, `was added (${t})`);
+    } else if (b !== undefined && t === undefined) {
+      recordConstraint(false, key, `was removed (was ${b})`);
+    } else if (b !== undefined && t !== undefined) {
+      recordConstraint(t > b, key, `changed from ${b} to ${t}`);
+    }
+  }
+
+  // Upper-bound numeric constraints: adding or decreasing tightens; removing or increasing relaxes.
+  for (const key of ['maxLength', 'maximum', 'maxItems'] as const) {
+    const b = typeof effBase[key] === 'number' ? effBase[key] : undefined;
+    const t = typeof effTarget[key] === 'number' ? effTarget[key] : undefined;
+    if (b === t) continue;
+    if (b === undefined && t !== undefined) {
+      recordConstraint(true, key, `was added (${t})`);
+    } else if (b !== undefined && t === undefined) {
+      recordConstraint(false, key, `was removed (was ${b})`);
+    } else if (b !== undefined && t !== undefined) {
+      recordConstraint(t < b, key, `changed from ${b} to ${t}`);
+    }
+  }
+
+  // exclusiveMinimum / exclusiveMaximum (supports both OAS 3.1 numeric and OAS 3.0 boolean forms)
+  for (const [key, higherTightens] of [
+    ['exclusiveMinimum', true],
+    ['exclusiveMaximum', false],
+  ] as const) {
+    const b = effBase[key];
+    const t = effTarget[key];
+    if (b === t) continue;
+    if (typeof b === 'number' || typeof t === 'number') {
+      const bn = typeof b === 'number' ? b : undefined;
+      const tn = typeof t === 'number' ? t : undefined;
+      if (bn === undefined && tn !== undefined) {
+        recordConstraint(true, key, `was added (${tn})`);
+      } else if (bn !== undefined && tn === undefined) {
+        recordConstraint(false, key, `was removed (was ${bn})`);
+      } else if (bn !== undefined && tn !== undefined) {
+        recordConstraint(higherTightens ? tn > bn : tn < bn, key, `changed from ${bn} to ${tn}`);
+      }
+    } else if (typeof b === 'boolean' || typeof t === 'boolean') {
+      const bb = b === true;
+      const tb = t === true;
+      if (bb !== tb) {
+        recordConstraint(tb, key, tb ? 'was enabled' : 'was disabled');
+      }
+    }
+  }
+
+  // uniqueItems: false/undefined -> true tightens; true -> false/undefined relaxes.
+  const bUnique = effBase.uniqueItems === true;
+  const tUnique = effTarget.uniqueItems === true;
+  if (bUnique !== tUnique) {
+    recordConstraint(tUnique, 'uniqueItems', tUnique ? 'was enabled' : 'was disabled');
+  }
+
+  // pattern, format, multipleOf: adding tightens, removing relaxes, changing is breaking in both directions.
+  for (const key of ['pattern', 'format', 'multipleOf'] as const) {
+    const b = effBase[key];
+    const t = effTarget[key];
+    if (b === t) continue;
+    if (b === undefined && t !== undefined) {
+      recordConstraint(true, key, `was added (${JSON.stringify(t)})`);
+    } else if (b !== undefined && t === undefined) {
+      recordConstraint(false, key, `was removed (was ${JSON.stringify(b)})`);
+    } else {
+      // Changing pattern/format/multipleOf can reject previously valid values in either direction.
+      record({
+        classification: 'breaking',
+        code: direction === 'request' ? 'REQUEST_CONSTRAINT_CHANGED' : 'RESPONSE_CONSTRAINT_CHANGED',
+        endpoint,
+        location: loc,
+        message: `${direction} schema constraint '${key}' at '${loc}' changed from ${JSON.stringify(b)} to ${JSON.stringify(t)}.`,
+      });
+    }
+  }
+}
+
 /**
  * Semantically compares two resolved OpenAPI specifications and classifies changes into
  * `breaking` vs `nonBreaking` using O(E + P + F) indexed lookups.
@@ -304,6 +430,42 @@ export function diffOpenApiSpecs(
                 endpoint,
                 location: loc,
                 message: `Response enum value ${val} added at '${loc}'.`,
+              });
+            }
+          }
+        }
+      }
+
+      // Validation constraints (minLength, maxLength, minimum, maximum, pattern, format, etc.)
+      diffValidationConstraints(effBase, effTarget, direction, endpoint, loc, record);
+
+      // Union branches (oneOf / anyOf with >= 2 non-null branches)
+      if ((baseType === 'oneOf' || baseType === 'anyOf') && baseType === targetType) {
+        const baseBranches = Array.isArray(effBase[baseType]) ? (effBase[baseType] as unknown[]) : [];
+        const targetBranches = Array.isArray(effTarget[baseType]) ? (effTarget[baseType] as unknown[]) : [];
+        const baseSigs = new Set(baseBranches.map((b) => unionBranchSignature(b)));
+        const targetSigs = new Set(targetBranches.map((b) => unionBranchSignature(b)));
+        if (direction === 'request') {
+          for (const sig of baseSigs) {
+            if (!targetSigs.has(sig)) {
+              record({
+                classification: 'breaking',
+                code: 'REQUEST_UNION_BRANCH_REMOVED',
+                endpoint,
+                location: loc,
+                message: `Request ${baseType} branch '${sig}' removed at '${loc}'.`,
+              });
+            }
+          }
+        } else {
+          for (const sig of targetSigs) {
+            if (!baseSigs.has(sig)) {
+              record({
+                classification: 'breaking',
+                code: 'RESPONSE_UNION_BRANCH_ADDED',
+                endpoint,
+                location: loc,
+                message: `Response ${baseType} branch '${sig}' added at '${loc}'.`,
               });
             }
           }
@@ -535,7 +697,7 @@ export function diffOpenApiSpecs(
       }
     }
     for (const mediaType of Object.keys(targetReqContent)) {
-      if (!(mediaType in baseReqContent)) {
+      if (!Object.hasOwn(baseReqContent, mediaType)) {
         record({
           classification: 'non_breaking',
           code: 'REQUEST_MEDIA_TYPE_ADDED',
@@ -625,7 +787,7 @@ export function diffOpenApiSpecs(
       }
     }
     for (const status of Object.keys(targetResps)) {
-      if (!(status in baseResps)) {
+      if (!Object.hasOwn(baseResps, status)) {
         record({
           classification: 'non_breaking',
           code: 'RESPONSE_STATUS_ADDED',

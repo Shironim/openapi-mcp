@@ -1237,4 +1237,124 @@ paths:
     expect(cachedSubtree.fromCache).toBe(true);
     expect(loadRawOpenApiDocument({ rootDir: root }).fromCache).toBe(true);
   });
+
+  it('detects breaking validation constraint tightenings and oneOf/anyOf union branch changes in diffOpenApiSpecs', () => {
+    const base = {
+      openapi: '3.1.0',
+      info: { title: 'Constraint API', version: '1.0.0' },
+      paths: {
+        '/search': {
+          get: {
+            parameters: [
+              { name: 'q', in: 'query', schema: { type: 'string' } },
+              { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 1, maximum: 100 } },
+              { name: 'tag', in: 'query', schema: { type: 'string', minLength: 2, maxLength: 20 } },
+            ],
+            responses: {
+              '200': {
+                description: 'OK',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        code: { type: 'string', minLength: 4, pattern: '^[A-Z]+$' },
+                        result: {
+                          oneOf: [{ type: 'string' }, { type: 'integer' }],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          post: {
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      payload: {
+                        oneOf: [{ type: 'string' }, { type: 'integer' }, { type: 'boolean' }],
+                      },
+                      items: { type: 'array', items: { type: 'string' }, minItems: 1 },
+                    },
+                  },
+                },
+              },
+            },
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    };
+
+    const target = {
+      openapi: '3.1.0',
+      info: { title: 'Constraint API', version: '2.0.0' },
+      paths: {
+        '/search': {
+          get: {
+            parameters: [
+              { name: 'q', in: 'query', schema: { type: 'string', minLength: 3 } },
+              { name: 'limit', in: 'query', schema: { type: 'integer', minimum: 5, maximum: 50 } },
+              { name: 'tag', in: 'query', schema: { type: 'string', minLength: 1, maxLength: 30 } },
+            ],
+            responses: {
+              '200': {
+                description: 'OK',
+                content: {
+                  'application/json': {
+                    schema: {
+                      type: 'object',
+                      properties: {
+                        code: { type: 'string', minLength: 2 },
+                        result: {
+                          oneOf: [{ type: 'string' }, { type: 'integer' }, { type: 'boolean' }],
+                        },
+                      },
+                    },
+                  },
+                },
+              },
+            },
+          },
+          post: {
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    properties: {
+                      payload: {
+                        oneOf: [{ type: 'string' }, { type: 'integer' }],
+                      },
+                      items: { type: 'array', items: { type: 'string' }, minItems: 2, uniqueItems: true },
+                    },
+                  },
+                },
+              },
+            },
+            responses: { '200': { description: 'OK' } },
+          },
+        },
+      },
+    };
+
+    const report = diffOpenApiSpecs(base, target);
+    expect(report.hasBreakingChanges).toBe(true);
+
+    const breakingLocCodes = report.breaking.map((c) => `${c.code}@${c.location}`);
+    expect(breakingLocCodes).toContain('REQUEST_CONSTRAINT_TIGHTENED@parameters.query:q');
+    expect(breakingLocCodes).toContain('REQUEST_CONSTRAINT_TIGHTENED@parameters.query:limit');
+    expect(breakingLocCodes).toContain('RESPONSE_CONSTRAINT_RELAXED@responses.200.application/json.code');
+    expect(breakingLocCodes).toContain('RESPONSE_UNION_BRANCH_ADDED@responses.200.application/json.result');
+    expect(breakingLocCodes).toContain('REQUEST_UNION_BRANCH_REMOVED@requestBody.application/json.payload');
+    expect(breakingLocCodes).toContain('REQUEST_CONSTRAINT_TIGHTENED@requestBody.application/json.items');
+
+    const nonBreakingLocCodes = report.nonBreaking.map((c) => `${c.code}@${c.location}`);
+    expect(nonBreakingLocCodes).toContain('REQUEST_CONSTRAINT_RELAXED@parameters.query:tag');
+  });
 });
