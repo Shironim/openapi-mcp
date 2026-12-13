@@ -24,7 +24,7 @@ Both installers verify SHA-256 checksums against `checksums.txt` and support opt
 
 | Variable | Description | Default |
 | :--- | :--- | :--- |
-| `OPENAPI_MCP_VERSION` | Specific release tag to install (e.g. `v0.2.1`). | Latest GitHub release |
+| `OPENAPI_MCP_VERSION` | Specific release tag to install (e.g. `v0.2.2`). | Latest GitHub release |
 | `OPENAPI_MCP_INSTALL_DIR` | Target binary directory. | `/usr/local/bin` (if writable) or `~/.local/bin` on Unix; `%LOCALAPPDATA%\Programs\openapi-mcp` on Windows |
 | `OPENAPI_MCP_REPO` | GitHub repository slug. | `Shironim/openapi-mcp` |
 
@@ -98,7 +98,7 @@ When `--root` is omitted and your MCP client advertises the `roots` capability (
 - **Single spec**: If your spec lives at the workspace root, `api/`, or `docs/` as `openapi.yml`, `openapi.yaml`, or `openapi.json`, OpenAPI MCP detects it automatically. You can also pin a path with `--spec api/openapi.yml`.
 - **Multiple specs**: In a monorepo, omit `--spec` and let agents read `openapi://specs/catalog` or call `openapi_inspect({ target: "catalog", root })`, then pass `root` and `spec_path` consistently on individual tool or resource requests.
 
-> **CI coverage:** `--fail-on-breaking` exits `1` when the diff detects a breaking change. Exit `0` is not proof of compatibility: v0.2.1 can miss a newly added `minLength` on a query parameter. Use this alongside contract tests or another compatibility check. See [diff coverage limits](/docs/tools/query-and-diff#coverage-limits).
+> **CI coverage:** `--fail-on-breaking` exits `1` when the diff detects a breaking change. Exit `0` is not proof of full semantic compatibility for keywords the structural diff does not cover (such as `additionalProperties` or custom vendor extensions). Use this alongside contract tests or another compatibility check. See [diff coverage limits](/docs/tools/query-and-diff#coverage-limits).
 
 ## CLI Reference (Local & CI)
 

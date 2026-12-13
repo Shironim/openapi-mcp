@@ -1,7 +1,7 @@
 ---
 title: Introduction
 description: Local OpenAPI MCP server, CLI, and reusable TypeScript engine for AI coding agents and CI pipelines.
-badge: v0.2.1
+badge: v0.2.2
 ---
 
 **OpenAPI MCP** (`@dimassetoid/openapi-mcp`) is a local MCP server, CLI, and TypeScript engine for OpenAPI 3.0, OpenAPI 3.1, and Swagger 2.0 specifications.

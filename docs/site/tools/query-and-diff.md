@@ -100,14 +100,14 @@ Returns `{ baseSpec?, targetSpec?, hasBreakingChanges, summary, breaking, nonBre
 
 ### Coverage Limits
 
-`hasBreakingChanges: false` means no supported breaking change was detected; it does not prove the contracts are compatible. For example, in v0.2.1, adding `minLength: 3` to a previously unrestricted string query parameter reports no change even though formerly valid values such as `ab` are now rejected. Use contract tests or an additional compatibility check for constraints the diff does not cover.
+`hasBreakingChanges: false` means no supported breaking change was detected; it does not prove the contracts are compatible in every runtime scenario. While v0.2.2 covers schema types, enums, validation constraints (`minLength`, `maxLength`, `minimum`, `maximum`, `minItems`, `maxItems`, `exclusiveMinimum`, `exclusiveMaximum`, `pattern`, `format`), and `oneOf`/`anyOf` union branches, uncovered keywords (such as `additionalProperties`, `discriminator` mappings, or custom `x-*` extensions) are not diffed. Use contract tests or an additional compatibility check for constraints the diff does not cover.
 
 ### How Changes Are Classified
 
 | Category | Examples |
 | :--- | :--- |
-| **Breaking** | Removed endpoints (`ENDPOINT_REMOVED`), removed parameters (`PARAMETER_REMOVED`), parameters becoming required (`PARAMETER_BECAME_REQUIRED`), new required parameters (`REQUIRED_PARAMETER_ADDED`), required request bodies (`REQUEST_BODY_BECAME_REQUIRED`), removed request/response media types or response statuses, schema type changes, removed request enum values, added response enum values, removed request/response properties, optional-to-required request properties, required-to-optional response properties, new required request properties. |
-| **Non-breaking** | Added endpoints (`ENDPOINT_ADDED`), newly deprecated endpoints (`ENDPOINT_DEPRECATED`), new optional parameters (`OPTIONAL_PARAMETER_ADDED`), added response status codes (`RESPONSE_STATUS_ADDED`), added request media types (`REQUEST_MEDIA_TYPE_ADDED`), new optional request properties (`REQUEST_OPTIONAL_PROPERTY_ADDED`), new response properties (`RESPONSE_PROPERTY_ADDED`). |
+| **Breaking** | Removed endpoints (`ENDPOINT_REMOVED`), removed parameters (`PARAMETER_REMOVED`), parameters becoming required (`PARAMETER_BECAME_REQUIRED`), new required parameters (`REQUIRED_PARAMETER_ADDED`), required request bodies (`REQUEST_BODY_BECAME_REQUIRED`), removed request/response media types or response statuses, schema type changes, removed request enum values, added response enum values, tightened request constraints (`REQUEST_CONSTRAINT_TIGHTENED`), relaxed response constraints (`RESPONSE_CONSTRAINT_RELAXED`), removed request `oneOf`/`anyOf` branches (`REQUEST_UNION_BRANCH_REMOVED`), added response `oneOf`/`anyOf` branches (`RESPONSE_UNION_BRANCH_ADDED`), removed request/response properties, optional-to-required request properties, required-to-optional response properties, new required request properties. |
+| **Non-breaking** | Added endpoints (`ENDPOINT_ADDED`), newly deprecated endpoints (`ENDPOINT_DEPRECATED`), new optional parameters (`OPTIONAL_PARAMETER_ADDED`), added response status codes (`RESPONSE_STATUS_ADDED`), added request media types (`REQUEST_MEDIA_TYPE_ADDED`), relaxed request constraints (`REQUEST_CONSTRAINT_RELAXED`), tightened response constraints (`RESPONSE_CONSTRAINT_TIGHTENED`), new optional request properties (`REQUEST_OPTIONAL_PROPERTY_ADDED`), new response properties (`RESPONSE_PROPERTY_ADDED`). |
 
 ---
 
