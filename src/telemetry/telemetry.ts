@@ -288,7 +288,7 @@ export class OpenApiTelemetry {
     let emptyResultsCount = 0;
     const durations: number[] = [];
     const recentErrors: OpenApiObservabilitySummary['recentErrors'] = [];
-    const toolMap: Record<string, { calls: number; errors: number; durations: number[]; bytesOut: number }> = {};
+    const toolMap: Record<string, { calls: number; errors: number; durations: number[]; bytesOut: number }> = Object.create(null);
 
     for (const ev of events) {
       const toolName = ev.tool || 'unknown';

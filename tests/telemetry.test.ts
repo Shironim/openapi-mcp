@@ -73,4 +73,20 @@ describe('OpenApiTelemetry', () => {
     expect(parsed.totalCalls).toBe(1);
     expect(parsed.toolBreakdown.openapi_inspect.calls).toBe(1);
   });
+
+  it('aggregates prototype-key tool names like constructor and toString without throwing', () => {
+    OpenApiTelemetry.recordToolResponse(
+      { tool: 'constructor', durationMs: 5, workspaceRoot: tempDir },
+      { content: [{ type: 'text', text: '{}' }] }
+    );
+    OpenApiTelemetry.recordToolResponse(
+      { tool: 'toString', durationMs: 7, workspaceRoot: tempDir },
+      { content: [{ type: 'text', text: '{}' }] }
+    );
+
+    const summary = OpenApiTelemetry.getSummary({ workspaceRoot: tempDir });
+    expect(summary.totalCalls).toBe(2);
+    expect(summary.toolBreakdown['constructor']?.calls).toBe(1);
+    expect(summary.toolBreakdown['toString']?.calls).toBe(1);
+  });
 });
