@@ -9,3 +9,6 @@ release/
 # Septum local database and cache
 .septum/*.db*
 .septum/
+
+# Verity local cache and run artifacts
+.verity/
