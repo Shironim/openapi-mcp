@@ -1,0 +1,30 @@
+{
+  "schema_version": "1.0",
+  "id": "openapi-mcp",
+  "name": "OpenAPI MCP",
+  "packageName": "@dimassetoid/openapi-mcp",
+  "binaryName": "openapi-mcp",
+  "tagline": "Local MCP server, CLI, and OpenAPI engine for AI agents and CI to search endpoints, validate specs, and detect breaking API changes.",
+  "tools": [
+    {
+      "name": "openapi_query",
+      "description": "Execute bounded QuickJS queries against resolved OpenAPI specs with helpers for endpoints, examples, and schema refs.",
+      "docPath": "/docs/tools/query-and-diff"
+    },
+    {
+      "name": "openapi_diff",
+      "description": "Compare two OpenAPI specs semantically across versions, branches, or files and classify breaking vs non-breaking changes.",
+      "docPath": "/docs/tools/query-and-diff"
+    },
+    {
+      "name": "openapi_diagnostics",
+      "description": "Validate OpenAPI syntax, $ref integrity, parameter consistency, and schema soundness in one pass.",
+      "docPath": "/docs/tools/query-and-diff"
+    },
+    {
+      "name": "openapi_inspect",
+      "description": "Lazily expand a single JSON Pointer subtree (operation, schema, parameter, or response) without loading the full spec.",
+      "docPath": "/docs/tools/query-and-diff"
+    }
+  ]
+}
