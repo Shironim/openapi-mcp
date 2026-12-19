@@ -428,32 +428,6 @@ export async function runStdioServer(options: OpenApiMcpServerOptions = {}): Pro
     writeStderr(`[openapi-mcp] Transport error: ${message}`);
   };
 
-  await server.connect(transport);
-
-  const prevOnMessage = transport.onmessage;
-  transport.onmessage = (message) => {
-    if (message && typeof message === 'object') {
-      const msg = message as Record<string, unknown>;
-      if (
-        (typeof msg.id === 'string' || typeof msg.id === 'number') &&
-        typeof msg.method === 'string'
-      ) {
-        pendingRequestIds.add(msg.id);
-      } else if (
-        msg.method === 'notifications/cancelled' &&
-        msg.params &&
-        typeof msg.params === 'object'
-      ) {
-        const reqId = (msg.params as Record<string, unknown>).requestId;
-        if (typeof reqId === 'string' || typeof reqId === 'number') {
-          pendingRequestIds.delete(reqId);
-          notifyDrainIdle();
-        }
-      }
-    }
-    return prevOnMessage?.(message);
-  };
-
   const origSend = transport.send.bind(transport);
   transport.send = (message) => {
     const sendPromise = origSend(message);
@@ -479,6 +453,32 @@ export async function runStdioServer(options: OpenApiMcpServerOptions = {}): Pro
         throw err;
       }
     );
+  };
+
+  await server.connect(transport);
+
+  const prevOnMessage = transport.onmessage;
+  transport.onmessage = (message) => {
+    if (message && typeof message === 'object') {
+      const msg = message as Record<string, unknown>;
+      if (
+        (typeof msg.id === 'string' || typeof msg.id === 'number') &&
+        typeof msg.method === 'string'
+      ) {
+        pendingRequestIds.add(msg.id);
+      } else if (
+        msg.method === 'notifications/cancelled' &&
+        msg.params &&
+        typeof msg.params === 'object'
+      ) {
+        const reqId = (msg.params as Record<string, unknown>).requestId;
+        if (typeof reqId === 'string' || typeof reqId === 'number') {
+          pendingRequestIds.delete(reqId);
+          notifyDrainIdle();
+        }
+      }
+    }
+    return prevOnMessage?.(message);
   };
 
   process.stdin.on('close', () => void drainAndShutdown('stdin:close', 0));

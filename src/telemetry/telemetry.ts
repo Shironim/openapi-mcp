@@ -129,7 +129,7 @@ export class OpenApiTelemetry {
       const bytesOut = Buffer.byteLength(combinedText, 'utf8');
       const linesOut = combinedText ? combinedText.split('\n').length : 0;
       const responseBytes = Buffer.byteLength(JSON.stringify(response), 'utf8');
-      const bloatAlert = responseBytes >= this.BLOAT_BYTE_THRESHOLD;
+      const bloatAlert = bytesOut >= this.BLOAT_BYTE_THRESHOLD;
       const isError = Boolean(response.isError);
       const isEmpty = !isError && (combinedText.trim() === '' || combinedText.trim() === 'null' || combinedText.trim() === '[]') ? true : undefined;
       const identity = computeOpenApiWorkspaceIdentity(meta.workspaceRoot);
@@ -200,11 +200,13 @@ export class OpenApiTelemetry {
       if (!existsSync(logDir)) {
         mkdirSync(logDir, { recursive: true, mode: 0o700 });
       }
-      if (existsSync(logPath)) {
+      try {
         const st = statSync(logPath);
         if (st.size + Buffer.byteLength(line, 'utf8') + 1 > this.MAX_LOG_SIZE_BYTES) {
           renameSync(logPath, `${logPath}.1`);
         }
+      } catch {
+        // File does not exist yet or rotated concurrently; fall through to append.
       }
       appendFileSync(logPath, `${line}\n`, { encoding: 'utf8', mode: 0o600 });
     } catch {

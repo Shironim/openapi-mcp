@@ -552,7 +552,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
                   skippedDirs: catalog.skippedDirs,
                 }
               : { rootDir: targetRoot, specPaths: catalog.specPaths };
-            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes, INSPECT_NAME);
           }
 
           if (pointer) {
@@ -566,7 +566,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
               fromCache: expanded.fromCache,
               value: expanded.value,
             };
-            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes, INSPECT_NAME);
           }
 
           if (target !== 'schemas') {
@@ -612,15 +612,15 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
 
             if (hasEndpointFilters || isPaginatedRequest) {
               const payload = makePaged(limit ?? 20);
-              return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+              return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes, INSPECT_NAME);
             }
             const fullPayload = { ...endpointIndex, specPath: relSpecPath };
             const fullText = JSON.stringify(fullPayload, null, 2);
             if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
-              return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
+              return formatBudgetedToolResult(fullPayload, fullText, max_bytes, INSPECT_NAME);
             }
             const pagedFallback = makePaged(20, true);
-            return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
+            return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes, INSPECT_NAME);
           }
 
           const loaded = readSpecWithTelemetry(root, spec_path);
@@ -659,15 +659,15 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
 
           if (hasSchemaFilters || isPaginatedRequest) {
             const payload = makePaged(limit ?? 20);
-            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes);
+            return formatBudgetedToolResult(payload, JSON.stringify(payload, null, 2), max_bytes, INSPECT_NAME);
           }
           const fullPayload = { ...schemaIndex, specPath: relSpecPath };
           const fullText = JSON.stringify(fullPayload, null, 2);
           if (Buffer.byteLength(fullText, 'utf8') <= effectiveMaxBytes) {
-            return formatBudgetedToolResult(fullPayload, fullText, max_bytes);
+            return formatBudgetedToolResult(fullPayload, fullText, max_bytes, INSPECT_NAME);
           }
           const pagedFallback = makePaged(20, true);
-          return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes);
+          return formatBudgetedToolResult(pagedFallback, JSON.stringify(pagedFallback, null, 2), max_bytes, INSPECT_NAME);
         } catch (err) {
           return buildActionableToolError(err, INSPECT_NAME);
         }
