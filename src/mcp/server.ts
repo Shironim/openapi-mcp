@@ -727,6 +727,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
       {
         tool: name,
         action: telemetryCtx.action,
+        traceId: typeof argsObj.trace_id === 'string' ? argsObj.trace_id : undefined,
         durationMs: Math.round(performance.now() - startedMs),
         workspaceRoot: telemetryCtx.workspaceRoot,
         specPath: telemetryCtx.specPath,

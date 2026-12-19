@@ -9,6 +9,7 @@ export interface OpenApiToolCallEvent {
   event: 'tool_call_completed' | 'tool_call_failed';
   tool: string;
   action?: string;
+  trace_id?: string;
   duration_ms: number;
   status: 'success' | 'error';
   workspace_name: string;
@@ -112,6 +113,7 @@ export class OpenApiTelemetry {
     meta: {
       tool: string;
       action?: string;
+      traceId?: string;
       durationMs: number;
       workspaceRoot: string;
       specPath?: string;
@@ -144,8 +146,12 @@ export class OpenApiTelemetry {
       const scSummary = sc?.summary && typeof sc.summary === 'object' ? (sc.summary as Record<string, unknown>) : undefined;
       const domainSignals: Record<string, unknown> = {};
       if (typeof scSummary?.breakingCount === 'number') domainSignals.breaking_count = scSummary.breakingCount;
-      if (typeof scSummary?.endpointsMissingErrorContracts === 'number') {
+      if (typeof scSummary?.endpointsMissingErrorContractsCount === 'number') {
+        domainSignals.missing_error_contracts = scSummary.endpointsMissingErrorContractsCount;
+      } else if (typeof scSummary?.endpointsMissingErrorContracts === 'number') {
         domainSignals.missing_error_contracts = scSummary.endpointsMissingErrorContracts;
+      } else if (Array.isArray(scSummary?.endpointsMissingErrorContracts)) {
+        domainSignals.missing_error_contracts = scSummary.endpointsMissingErrorContracts.length;
       }
       if (sc?.truncatedByBudget === true) domainSignals.truncated_by_budget = true;
 
@@ -155,6 +161,7 @@ export class OpenApiTelemetry {
         event: isError ? 'tool_call_failed' : 'tool_call_completed',
         tool: meta.tool.slice(0, 64),
         ...(meta.action ? { action: meta.action.slice(0, 64) } : {}),
+        ...(meta.traceId ? { trace_id: meta.traceId.slice(0, 128) } : {}),
         duration_ms: Math.max(0, Math.round(meta.durationMs)),
         status: isError ? 'error' : 'success',
         workspace_name: identity.workspace_name,
