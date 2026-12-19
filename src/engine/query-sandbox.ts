@@ -218,10 +218,11 @@ export async function evaluateSandboxQuery(
     }
 
     const metaJson = serializeMetadata(options.metadata);
-    const serialize = unwrap(context.evalCode(`
+    const bootstrap = unwrap(context.evalCode(`
       "use strict";
-      (() => {
+      (specJson, metaJson) => {
         const stringify = JSON.stringify;
+        const parse = JSON.parse;
         const freeze = (value) => {
           if (value !== null && typeof value === "object") {
             for (const child of Object.values(value)) freeze(child);
@@ -229,9 +230,9 @@ export async function evaluateSandboxQuery(
           }
           return value;
         };
-        const __meta = freeze(JSON.parse(${JSON.stringify(metaJson)}));
+        const __meta = freeze(parse(metaJson));
         Object.defineProperty(globalThis, "spec", {
-          value: freeze(JSON.parse(${JSON.stringify(specJson)})), enumerable: true
+          value: freeze(parse(specJson)), enumerable: true
         });
         ${GUEST_HELPERS_SOURCE}
         Object.freeze(Object.prototype);
@@ -241,8 +242,14 @@ export async function evaluateSandboxQuery(
           const text = stringify(value, null, 2);
           return text?.length > ${MAX_RESULT_BYTES} ? 0 : text;
         };
-      })()
+      }
     `), 'SANDBOX_LIMIT');
+    const specJsonHandle = scope.manage(context.newString(specJson));
+    const metaJsonHandle = scope.manage(context.newString(metaJson));
+    const serialize = unwrap(
+      context.callFunction(bootstrap, context.undefined, specJsonHandle, metaJsonHandle),
+      'SANDBOX_LIMIT'
+    );
 
     // Measure query execution timeout independently of guest spec parse/freeze bootstrap.
     phase = 'query';

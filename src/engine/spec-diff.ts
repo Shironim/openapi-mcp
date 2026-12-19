@@ -134,30 +134,49 @@ function inspectSchema(schema: unknown, depth = 0, seen = new Set<object>()): No
   }
 }
 
-function mergeObjectShape(schema: unknown, depth = 0): {
+function mergeObjectShape(
+  schema: unknown,
+  depth = 0,
+  seen = new Set<object>(),
+  cache?: WeakMap<object, { properties: Map<string, unknown>; required: Set<string> }>
+): {
   properties: Map<string, unknown>;
   required: Set<string>;
 } {
+  if (depth > 4 || !isRecord(schema) || seen.has(schema)) {
+    return { properties: new Map(), required: new Set() };
+  }
+  if (depth === 0 && cache) {
+    const cached = cache.get(schema);
+    if (cached) return cached;
+  }
   const properties = new Map<string, unknown>();
   const required = new Set<string>();
-  if (depth > 4 || !isRecord(schema)) return { properties, required };
-
-  if (isRecord(schema.properties)) {
-    for (const [k, v] of Object.entries(schema.properties)) properties.set(k, v);
-  }
-  if (Array.isArray(schema.required)) {
-    for (const r of schema.required) {
-      if (typeof r === 'string') required.add(r);
+  seen.add(schema);
+  try {
+    if (isRecord(schema.properties)) {
+      for (const [k, v] of Object.entries(schema.properties)) properties.set(k, v);
     }
-  }
-  if (Array.isArray(schema.allOf)) {
-    for (const branch of schema.allOf) {
-      const sub = mergeObjectShape(branch, depth + 1);
-      for (const [k, v] of sub.properties) properties.set(k, v);
-      for (const r of sub.required) required.add(r);
+    if (Array.isArray(schema.required)) {
+      for (const r of schema.required) {
+        if (typeof r === 'string') required.add(r);
+      }
     }
+    if (Array.isArray(schema.allOf)) {
+      for (const branch of schema.allOf) {
+        const sub = mergeObjectShape(branch, depth + 1, seen, cache);
+        for (const [k, v] of sub.properties) properties.set(k, v);
+        for (const r of sub.required) required.add(r);
+      }
+    }
+  } finally {
+    seen.delete(schema);
   }
-  return { properties, required };
+  const result = { properties, required };
+  if (depth === 0 && cache) {
+    cache.set(schema, result);
+  }
+  return result;
 }
 
 function unionBranchSignature(schema: unknown): string {
@@ -781,6 +800,17 @@ export function diffOpenApiSpecs(
               endpoint,
               location: `responses.${status}.${mediaType}.schema`,
               message: `Response schema for status '${status}' media type '${mediaType}' was added.`,
+            });
+          }
+        }
+        for (const mediaType of Object.keys(targetContent)) {
+          if (!Object.hasOwn(baseContent, mediaType)) {
+            record({
+              classification: 'non_breaking',
+              code: 'RESPONSE_MEDIA_TYPE_ADDED',
+              endpoint,
+              location: `responses.${status}.${mediaType}`,
+              message: `Response media type '${mediaType}' for status '${status}' was added.`,
             });
           }
         }

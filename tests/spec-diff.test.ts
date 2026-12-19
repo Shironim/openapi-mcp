@@ -42,6 +42,20 @@ describe('OpenAPI Spec Diff Contract', () => {
     }
   });
 
+  it('records RESPONSE_MEDIA_TYPE_ADDED as non-breaking when a new response media type is added', () => {
+    const base = spec(query(unrestricted), response(unrestricted));
+    const target = spec(query(unrestricted), {
+      description: 'OK',
+      content: {
+        'application/json': { schema: { type: 'object', properties: { status: unrestricted } } },
+        'text/csv': { schema: { type: 'string' } },
+      },
+    });
+    const diff = diffOpenApiSpecs(base, target);
+    expect(diff.hasBreakingChanges).toBe(false);
+    expect(diff.nonBreaking.some((f) => f.code === 'RESPONSE_MEDIA_TYPE_ADDED')).toBe(true);
+  });
+
   it('detects breaking response schema changes in Swagger 2.0 specs', () => {
     const base = {
       swagger: '2.0',

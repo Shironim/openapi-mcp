@@ -1,6 +1,6 @@
 import { statSync } from 'node:fs';
 import { dirname, relative } from 'node:path';
-import { buildEndpointIndex, type EndpointIndex } from './index-builder.js';
+import { HTTP_METHODS, buildEndpointIndex, type EndpointIndex } from './index-builder.js';
 import { isRecord } from './json.js';
 import { parseDocumentWithLocations, type SourceLocation } from './source-map.js';
 import {
@@ -234,12 +234,18 @@ function resolveShallowRefNode(
   return { value: cursor, file };
 }
 
+const rawEndpointSummaryCache = new WeakMap<object, EndpointIndex>();
+const HTTP_METHOD_SET = new Set<string>(HTTP_METHODS);
+
 /**
  * Builds the endpoint summary index from a raw OpenAPI document in O(endpoints) without
  * expanding deep nested schemas on unrelated endpoints.
  */
 export function buildRawEndpointSummary(rawDoc: RawOpenApiDocument): EndpointIndex {
   const entry = rawDoc.entryDoc;
+  const cached = rawEndpointSummaryCache.get(entry);
+  if (cached) return cached;
+
   const rawPaths = isRecord(entry.paths) ? entry.paths : {};
   const shallowPaths: Record<string, unknown> = {};
 
@@ -253,7 +259,7 @@ export function buildRawEndpointSummary(rawDoc: RawOpenApiDocument): EndpointInd
 
     const shallowItem: Record<string, unknown> = { ...resolvedPathItem };
     for (const [key, value] of Object.entries(resolvedPathItem)) {
-      if (!isRecord(value)) continue;
+      if (!HTTP_METHOD_SET.has(key.toLowerCase()) || !isRecord(value)) continue;
       let opFile = resolvedPath.file;
       if (typeof value.$ref === 'string') {
         const resolvedOp = resolveShallowRefNode(value, rawDoc, resolvedPath.file);
@@ -274,11 +280,13 @@ export function buildRawEndpointSummary(rawDoc: RawOpenApiDocument): EndpointInd
     shallowPaths[pathKey] = shallowItem;
   }
 
-  return buildEndpointIndex(
+  const index = buildEndpointIndex(
     { ...entry, paths: shallowPaths },
     rawDoc.entryPath,
     rawDoc.sourceLocations
   );
+  rawEndpointSummaryCache.set(entry, index);
+  return index;
 }
 
 function resolvePointerSubtreeTarget(
@@ -366,10 +374,22 @@ export function expandPointerSubtree(
   const entry = { value, nodeVisits: stats.nodeVisits, expandedBytes: stats.expandedBytes };
 
   if (docSubtreeCache) {
+    const existing = docSubtreeCache.get(normalizedPointer);
+    if (existing) docSubtreeCache.delete(normalizedPointer);
     docSubtreeCache.set(normalizedPointer, entry);
-    if (docSubtreeCache.size > MAX_SUBTREE_CACHE_ENTRIES) {
-      const oldestKey = docSubtreeCache.keys().next().value;
-      if (oldestKey !== undefined) docSubtreeCache.delete(oldestKey);
+    const maxSubtreeCacheBytes = limits.maxSpecBytes * 2;
+    let totalBytes = 0;
+    for (const cachedEntry of docSubtreeCache.values()) {
+      totalBytes += cachedEntry.expandedBytes;
+    }
+    while (
+      docSubtreeCache.size > MAX_SUBTREE_CACHE_ENTRIES ||
+      (docSubtreeCache.size > 1 && totalBytes > maxSubtreeCacheBytes)
+    ) {
+      const oldest = docSubtreeCache.entries().next().value;
+      if (!oldest) break;
+      docSubtreeCache.delete(oldest[0]);
+      totalBytes -= oldest[1].expandedBytes;
     }
   }
 

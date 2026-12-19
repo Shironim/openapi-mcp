@@ -170,7 +170,10 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
   }
 
   // 1. Walk raw document (and any referenced external files) to detect broken/remote/escaping $refs.
+  const MAX_REF_HOPS = 8;
   let visits = 0;
+  let scanTruncatedReason: string | undefined;
+  let refHopLimitReported = false;
   const seenObjects = new WeakSet<object>();
   const scannedExternalFiles = new Set<string>([entryPath]);
   function scanRefs(
@@ -182,7 +185,16 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
     currentDoc: unknown,
     currentLocMap: Map<string, SourceLocation>,
   ): void {
-    if (++visits > limits.maxNodeVisits || depth > MAX_DIAGNOSTIC_DEPTH) return;
+    if (++visits > limits.maxNodeVisits) {
+      truncated = true;
+      scanTruncatedReason ??= `Diagnostic scan exceeded maxNodeVisits (${limits.maxNodeVisits}); remaining nodes were skipped.`;
+      return;
+    }
+    if (depth > MAX_DIAGNOSTIC_DEPTH) {
+      truncated = true;
+      scanTruncatedReason ??= `Diagnostic scan exceeded MAX_DIAGNOSTIC_DEPTH (${MAX_DIAGNOSTIC_DEPTH}); deeper nodes were skipped.`;
+      return;
+    }
     if (node === null || typeof node !== 'object') return;
     if (seenObjects.has(node)) return;
     seenObjects.add(node);
@@ -275,6 +287,14 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
   }
 
   scanRefs(doc, '', 0, false, entryPath, doc, locMap);
+  if (scanTruncatedReason) {
+    truncated = true;
+    pushIssue({
+      severity: 'warning',
+      code: 'DIAGNOSTIC_SCAN_TRUNCATED',
+      message: scanTruncatedReason,
+    });
+  }
 
   // 2. Semantic & contract quality checks across paths/operations.
   const securitySchemes = new Set<string>(
@@ -318,7 +338,7 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
     let currentDoc = initialDoc;
     const seen = new Set<object>();
 
-    for (let depth = 0; depth < 8; depth++) {
+    for (let depth = 0; depth < MAX_REF_HOPS; depth++) {
       if (!isRecord(current)) return undefined;
       if (seen.has(current)) return undefined;
       seen.add(current);
@@ -347,6 +367,15 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
       current = resolved.value;
       currentFile = nextFile;
       currentDoc = nextDoc;
+    }
+    truncated = true;
+    if (!refHopLimitReported) {
+      refHopLimitReported = true;
+      pushIssue({
+        severity: 'warning',
+        code: 'REF_HOP_LIMIT_EXCEEDED',
+        message: `A $ref chain exceeded MAX_REF_HOPS (${MAX_REF_HOPS}); semantic checks for that node were skipped.`,
+      });
     }
     return undefined;
   };
