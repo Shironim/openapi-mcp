@@ -1,6 +1,6 @@
 {
   "name": "@dimassetoid/openapi-mcp",
-  "version": "0.2.3",
+  "version": "0.2.4",
   "description": "Local Code Mode MCP server and reusable OpenAPI engine for AI coding agents",
   "publishConfig": {
     "access": "public"
@@ -57,8 +57,11 @@
   "scripts": {
     "start": "bun run src/index.ts",
     "serve": "bun run src/index.ts serve",
-    "test": "bun test",
+    "test": "bun test tests/*.test.ts",
+    "test:ci": "bun test tests/*.test.ts",
+    "test:local": "bun test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
+    "lint": "eslint . --max-warnings=0",
     "build": "tsc -p tsconfig.build.json && node -e \"if(process.platform!=='win32')require('node:fs').chmodSync('dist/index.js',0o755)\"",
     "compile:all": "bun run scripts/compile.ts",
     "prepublishOnly": "bun run typecheck && bun run build && bun test"
@@ -72,8 +75,15 @@
     "zod": "4.6.7"
   },
   "devDependencies": {
+    "@eslint/js": "10.0.1",
     "@types/bun": "^1.4.0",
     "@types/node": "^22.13.4",
-    "typescript": "^5.7.3"
+    "eslint": "10.17.0",
+    "eslint-config-prettier": "10.2.0",
+    "eslint-import-resolver-typescript": "4.4.6",
+    "eslint-plugin-import-x": "4.20.4",
+    "eslint-plugin-unused-imports": "4.4.1",
+    "typescript": "^5.7.3",
+    "typescript-eslint": "8.76.0"
   }
 }
