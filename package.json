@@ -58,8 +58,6 @@
     "start": "bun run src/index.ts",
     "serve": "bun run src/index.ts serve",
     "test": "bun test tests/*.test.ts",
-    "test:ci": "bun test tests/*.test.ts",
-    "test:local": "bun test tests/*.test.ts",
     "typecheck": "tsc --noEmit",
     "lint": "eslint . --max-warnings=0",
     "build": "tsc -p tsconfig.build.json && node -e \"if(process.platform!=='win32')require('node:fs').chmodSync('dist/index.js',0o755)\"",
