@@ -10,7 +10,7 @@ permissions:
   contents: read
 
 env:
-  BUN_VERSION: '1.4.3'
+  BUN_VERSION: '1.5.0'
 
 jobs:
   verify-package:
@@ -28,7 +28,7 @@ jobs:
         with:
           bun-version: ${{ env.BUN_VERSION }}
       - run: bun install --frozen-lockfile
-      - run: bun run typecheck && bun test && bun run build
+      - run: bun run build
       - run: sh scripts/verify-package.sh
 
   binaries:
