@@ -122,20 +122,20 @@ openapi-mcp stats [--root <dir>] [--days <N>] [--json]
 openapi-mcp update [version] [--check] [--json]
 ```
 
-See [Getting Started & CLI Reference](docs/feature/getting-started.md#cli-reference) for the full option table (`--json`, `-h`/`--help`, `-v`/`--version`) and monorepo setup.
+See [Getting Started](docs/site/guide/getting-started.md) for the full CLI option table (`--json`, `-h`/`--help`, `-v`/`--version`) and monorepo setup.
 
 ## Documentation
 
-- [Feature Overview & Architecture](docs/feature/README.md)
-- [Getting Started, MCP Setup & CLI Reference](docs/feature/getting-started.md)
-- [Specification Loader, `$ref` Resolution & Source Mapping](docs/feature/spec-loader.md)
-- [Indexes, Diagnostics & Workflow Prompts](docs/feature/index-and-prompts.md)
-- [Code Mode Query (`openapi_query`), Diagnostics, Inspect & Semantic Diff (`openapi_diff`)](docs/feature/openapi-query.md)
+- [Overview & Workflow](docs/site/index.md)
+- [Getting Started, MCP Setup & CLI Reference](docs/site/guide/getting-started.md)
+- [Specification Loader, `$ref` Resolution & Source Mapping](docs/site/reference/spec-loader.md)
+- [Indexes, Diagnostics & Workflow Prompts](docs/site/tools/indexes-and-prompts.md)
+- [Code Mode Query (`openapi_query`), Inspect & Semantic Diff (`openapi_diff`)](docs/site/tools/query-and-diff.md)
 - [Agent Skill Playbook (`use-openapi-mcp`)](skills/use-openapi-mcp/SKILL.md)
 
 ## Development
 
-Run the local verification suite (see [Getting Started](docs/feature/getting-started.md#development--verification) for all packaging and binary targets):
+Run the local verification suite (see [Getting Started](docs/site/guide/getting-started.md) for packaging and binary targets):
 
 ```sh
 bun install && bun run lint && bun run typecheck && bun test && bun run build
