@@ -13,8 +13,9 @@
 
 - **Monorepo & Dynamic Root Discovery (`openapi://specs/catalog`, `openapi_inspect`)** — Scans workspaces for OpenAPI entry files while skipping symlinks, unreadable directories (`EACCES`/`EPERM`), and build or dependency folders (`node_modules`, `vendor`, `dist`, `.git`, etc.). Supports MCP `roots/list` auto-binding (when `--root` is not pinned) plus per-request `?root=`/`root` overrides.
 - **Indexed Endpoints & Lazy Subtree Expansion (`openapi_inspect`, `openapi://endpoints/index`, `openapi://endpoints/search`)** — Summarizes HTTP methods, paths, `2xx`/`4xx`/`5xx` status codes, error bodies, auth schemes, deprecation flags, and `{ file, line }` source locations (`openapi_inspect({ target: "endpoints" })` uses $O(\text{endpoints})$ lazy loading via `buildRawEndpointSummary`, while `openapi://endpoints/*` loads the full `$ref`-validated snapshot), plus lazy single-subtree `$ref` expansion via `openapi_inspect({ pointer: "/paths/~1users/get" })`.
-- **Schema Index & Reverse References (`openapi://schemas/index`, `openapi://schemas/search`, `openapi_inspect`)** — Lists `components.schemas` / `definitions` with required fields, properties, `unusedSchemas`, source locations, and reverse `usedBy` operation references.
-- **Single-Pass Contract Diagnostics (`openapi://spec/diagnostics`, `openapi_diagnostics`, `openapi-mcp check`)** — Reports broken `$ref`s, duplicate `operationId`s, undeclared path parameters (including external `$ref`s), unknown security schemes, missing error contracts, and protected operations missing `401`/`403` responses in one pass.
+- **Schema Index & Reverse References (`openapi://schemas/index`, `openapi://schemas/search`, `openapi_inspect`)** — Lists `components.schemas` / `definitions` with required fields, properties, `unusedSchemas`, source locations, reverse `usedBy` operation references, and deduplicated `uniqueEndpoints`.
+- **Single-Pass Contract Diagnostics (`openapi://spec/diagnostics`, `openapi_diagnostics`, `openapi-mcp check`)** — Reports broken `$ref`s, duplicate `operationId`s, undeclared path parameters (including external `$ref`s), unknown security schemes, unused security schemes (`UNUSED_SECURITY_SCHEME`), missing error contracts, mutating operations without security (`MUTATING_ENDPOINT_MISSING_SECURITY`), and protected operations missing `401`/`403` responses in one pass.
+- **Performance & Security Hardening** — Memoizes non-cyclic `$ref` expansion in `spec-loader.ts` (propagating transitive schema usage), redacts secrets (`Bearer`, API keys, private keys) from telemetry error logs, and enforces layer boundaries via ESLint (`import-x/no-restricted-paths`).
 - **Sandboxed Query Engine (`openapi_query`)** — Runs read-only JavaScript in QuickJS WASM against frozen `spec` and built-in `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`, `helpers.meta`).
 - **Semantic Contract Diff (`openapi_diff`, `openapi-mcp diff`)** — Compares two local specifications and classifies changes into `breaking` and `nonBreaking`, preserving all `breaking` findings even when `nonBreaking` exceeds the default `16 KiB` budget (via graceful compaction or `include_non_breaking: false`).
 - **MCP Prompts & Agent Skill** — Ships four guided prompts (`sync-frontend-api`, `audit-error-contracts`, `review-breaking-changes`, `generate-test-fixtures`) and a portable Agent Skill at [skills/use-openapi-mcp/SKILL.md](skills/use-openapi-mcp/SKILL.md).
@@ -137,7 +138,7 @@ See [Getting Started & CLI Reference](docs/feature/getting-started.md#cli-refere
 Run the local verification suite (see [Getting Started](docs/feature/getting-started.md#development--verification) for all packaging and binary targets):
 
 ```sh
-bun install && bun run typecheck && bun test && bun run build
+bun install && bun run lint && bun run typecheck && bun test && bun run build
 ```
 
 ## License

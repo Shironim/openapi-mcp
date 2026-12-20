@@ -23,7 +23,7 @@ Reads workspace-relative OpenAPI entry filenames (`openapi.yml`, `openapi.yaml`,
 
 ## Component Schema Index & Search (`openapi://schemas/index`, `openapi://schemas/search`)
 
-- Indexes `components.schemas` (OpenAPI 3.x) or `definitions` (Swagger 2.0) with `name`, `type`, `description`, `required`, `properties`, `enumValues`, `sourceLocation`, and reverse references (`usedBy`: e.g. `"POST /orders (requestBody)"`).
+- Indexes `components.schemas` (OpenAPI 3.x) or `definitions` (Swagger 2.0) with `name`, `type`, `description`, `required`, `properties`, `enumValues`, `sourceLocation`, reverse references (`usedBy`: e.g. `"POST /orders (requestBody)"`), and deduplicated `uniqueEndpoints` (`"POST /orders"`).
 - Also lists `unusedSchemas` and enforces the same **64 KiB** soft cap with redirect to `openapi://schemas/search?limit=20`.
 - **Search template:** `openapi://schemas/search{?q,usedByPath,unusedOnly,offset,limit,root,spec_path}` (also exposed via `openapi_inspect` with `target: "schemas"`).
 
@@ -37,7 +37,8 @@ Collects up to 200 parse, `$ref`, and contract issues in a single pass without s
 - Missing `openapi`/`swagger` version or `info.title`
 - Duplicate `operationId` (`DUPLICATE_OPERATION_ID`)
 - Path template `{param}` not declared in `in: "path"` parameters (`UNDECLARED_PATH_PARAMETER`, resolving both local `#/...` and external relative `$ref` parameters)
-- Referenced `security` scheme missing from `components.securitySchemes` (`UNKNOWN_SECURITY_SCHEME`)
+- Referenced `security` scheme missing from `components.securitySchemes` (`UNKNOWN_SECURITY_SCHEME`) or declared scheme never referenced (`UNUSED_SECURITY_SCHEME`, severity `warning`)
+- Mutating operations (`POST`, `PUT`, `PATCH`, `DELETE`) omitting `security` when `securitySchemes` are defined (`MUTATING_ENDPOINT_MISSING_SECURITY`, severity `warning`; explicit `security: []` is skipped)
 - Operations missing `4xx`/`5xx` contracts (`MISSING_ERROR_CONTRACT`) or error responses without schemas (`ERROR_RESPONSE_MISSING_SCHEMA`, resolving both local and external `$ref` response objects)
 - Protected operations (effective `security` non-empty, excluding `security: []`) missing `401`/`403` responses (`AUTH_ENDPOINT_MISSING_401_403`, severity `info`)
 
