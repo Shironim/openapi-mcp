@@ -384,6 +384,9 @@ function childPosition(parent: Position, key: string, pointer: string): Position
 export function createSpecNodeExpander(options: SubtreeExpanderOptions) {
   const { root, entry, schema31, limits, parseFile, locations, schemaUsageMap } = options;
   const ancestors = new WeakSet<object>();
+  const refMemo = new Map<string, { value: unknown; bytes: number; usedSchemas: Set<string> }>();
+  const usageCollectors: Array<Set<string>> = [];
+  let cycleHits = 0;
   let visits = 0;
   let expandedBytes = 0;
 
@@ -427,7 +430,10 @@ export function createSpecNodeExpander(options: SubtreeExpanderOptions) {
       }
       return Object.is(node, -0) ? 0 : node;
     }
-    if (ancestors.has(node)) return `[Circular: #${pointer}]`;
+    if (ancestors.has(node)) {
+      cycleHits += 1;
+      return `[Circular: #${pointer}]`;
+    }
     ancestors.add(node);
     try {
       if (Array.isArray(node)) {
@@ -465,17 +471,49 @@ export function createSpecNodeExpander(options: SubtreeExpanderOptions) {
         locations.set(location.candidate, location.canonical);
         targetFile = location.canonical;
       }
-      if (targetFile === entry && opCtx) {
+      if (targetFile === entry) {
         const schemaName = extractLocalSchemaName(fragment);
-        if (schemaName) recordSchemaUsage(schemaName, opCtx);
+        if (schemaName) {
+          if (opCtx) recordSchemaUsage(schemaName, opCtx);
+          for (const collector of usageCollectors) collector.add(schemaName);
+        }
       }
       const target = resolvePointer(parseFile(targetFile), fragment, ref);
       if (target !== null && typeof target === 'object' && ancestors.has(target)) {
+        cycleHits += 1;
         countBytes(Buffer.byteLength(ref));
         return `[Circular: ${ref}]`;
       }
 
-      const resolved = expand(target, targetFile, fragment, depth + 1, position, opCtx);
+      const memoKey = `${targetFile}\0${fragment}\0${position}`;
+      const memoized = refMemo.get(memoKey);
+      let resolved: unknown;
+      if (memoized) {
+        countBytes(memoized.bytes);
+        if (opCtx) {
+          for (const schemaName of memoized.usedSchemas) recordSchemaUsage(schemaName, opCtx);
+        }
+        for (const collector of usageCollectors) {
+          for (const schemaName of memoized.usedSchemas) collector.add(schemaName);
+        }
+        resolved = memoized.value;
+      } else {
+        const cyclesBefore = cycleHits;
+        const bytesBefore = expandedBytes;
+        const collector = new Set<string>();
+        usageCollectors.push(collector);
+        try {
+          resolved = expand(target, targetFile, fragment, depth + 1, position, opCtx);
+        } finally {
+          usageCollectors.pop();
+        }
+        for (const parent of usageCollectors) {
+          for (const schemaName of collector) parent.add(schemaName);
+        }
+        if (cycleHits === cyclesBefore) {
+          refMemo.set(memoKey, { value: resolved, bytes: expandedBytes - bytesBefore, usedSchemas: collector });
+        }
+      }
       if (siblings.length === 0) return resolved;
 
       if (schema31 && position === 'schema') {

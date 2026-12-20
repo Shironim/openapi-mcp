@@ -176,7 +176,30 @@ export function validateSandboxCode(code: string): void {
   prepareQuery(code);
 }
 
-/** Runs and serializes the query within one bounded guest runtime. */
+interface PooledSandbox {
+  specJson: string;
+  metaJson: string;
+  runtime: ReturnType<Awaited<ReturnType<typeof getQuickJsModule>>['newRuntime']>;
+  context: QuickJSContext;
+  serialize: QuickJSHandle;
+  specHandle: QuickJSHandle;
+  state: {
+    deadline: number;
+    interrupted: boolean;
+  };
+}
+
+const MAX_POOLED_SANDBOXES = 2;
+const sandboxPool: PooledSandbox[] = [];
+
+function disposePooledSandbox(entry: PooledSandbox): void {
+  try { entry.specHandle.dispose(); } catch { /* already disposed */ }
+  try { entry.serialize.dispose(); } catch { /* already disposed */ }
+  try { entry.context.dispose(); } catch { /* already disposed */ }
+  try { entry.runtime.dispose(); } catch { /* already disposed */ }
+}
+
+/** Runs and serializes the query within a bounded, frozen guest runtime pooled by spec snapshot. */
 export async function evaluateSandboxQuery(
   spec: unknown,
   code: string,
@@ -184,96 +207,157 @@ export async function evaluateSandboxQuery(
 ): Promise<{ text: string | undefined; durationMs: number }> {
   const source = prepareQuery(code);
   const specJson = serializeSpec(spec);
+  const metaJson = serializeMetadata(options.metadata);
   const QuickJS = await getQuickJsModule();
 
   const configuredTimeout = options.timeoutMs;
   const timeoutMs = configuredTimeout !== undefined && Number.isFinite(configuredTimeout) && configuredTimeout > 0
     ? configuredTimeout
     : DEFAULT_SANDBOX_TIMEOUT_MS;
-  let deadline = performance.now() + Math.max(BOOTSTRAP_TIMEOUT_MS, timeoutMs);
-  let interrupted = false;
-  let phase: 'bootstrap' | 'query' = 'bootstrap';
-  return Scope.withScope((scope) => {
-    const runtime = scope.manage(QuickJS.newRuntime());
+
+  const poolIdx = sandboxPool.findIndex((p) => p.specJson === specJson && p.metaJson === metaJson);
+  let pooled: PooledSandbox | undefined;
+  let reuseHit = false;
+  if (poolIdx >= 0) {
+    pooled = sandboxPool.splice(poolIdx, 1)[0];
+    reuseHit = true;
+  }
+
+  if (!pooled) {
+    const state = {
+      deadline: performance.now() + Math.max(BOOTSTRAP_TIMEOUT_MS, timeoutMs),
+      interrupted: false,
+    };
+    const runtime = QuickJS.newRuntime();
     runtime.setMemoryLimit(GUEST_MEMORY_BYTES);
     runtime.setMaxStackSize(GUEST_STACK_BYTES);
     runtime.setInterruptHandler(() => {
-      interrupted ||= performance.now() >= deadline;
-      return interrupted;
+      state.interrupted ||= performance.now() >= state.deadline;
+      return state.interrupted;
     });
-    const context = scope.manage(runtime.newContext());
-
-    function unwrap(result: ReturnType<QuickJSContext["evalCode"]>, errorCode: string): QuickJSHandle {
-      if (result.error) {
-        result.error.dispose();
-        if (interrupted) {
-          if (phase === 'bootstrap') {
-            throw new Error('SANDBOX_LIMIT: Spec bootstrap exceeded time limit.');
-          }
-          throw new Error(`SANDBOX_TIMEOUT: Query exceeded ${timeoutMs}ms. Narrow the query.`);
+    const context = runtime.newContext();
+    try {
+      const bootstrapRes = context.evalCode(`
+        "use strict";
+        (specJson, metaJson) => {
+          const stringify = JSON.stringify;
+          const parse = JSON.parse;
+          const freeze = (value) => {
+            if (value !== null && typeof value === "object") {
+              for (const child of Object.values(value)) freeze(child);
+              Object.freeze(value);
+            }
+            return value;
+          };
+          const __meta = freeze(parse(metaJson));
+          Object.defineProperty(globalThis, "spec", {
+            value: freeze(parse(specJson)), enumerable: true
+          });
+          ${GUEST_HELPERS_SOURCE}
+          Object.freeze(Object.prototype);
+          Object.freeze(Array.prototype);
+          Object.freeze(Function.prototype);
+          Object.freeze(String.prototype);
+          Object.freeze(Number.prototype);
+          Object.freeze(Boolean.prototype);
+          Object.freeze(RegExp.prototype);
+          Object.freeze(Map.prototype);
+          Object.freeze(Set.prototype);
+          Object.freeze(Date.prototype);
+          Object.freeze(JSON);
+          Object.freeze(globalThis);
+          return (value) => {
+            if (value != null && typeof value.then === "function") return false;
+            const text = stringify(value);
+            return text?.length > ${MAX_RESULT_BYTES} ? 0 : text;
+          };
         }
-        throw new Error(`${errorCode}: Guest evaluation failed. Check the query, JSON output, and resource limits.`);
+      `);
+      if (bootstrapRes.error) {
+        bootstrapRes.error.dispose();
+        if (state.interrupted) throw new Error('SANDBOX_LIMIT: Spec bootstrap exceeded time limit.');
+        throw new Error('SANDBOX_LIMIT: Guest evaluation failed. Check the query, JSON output, and resource limits.');
       }
-      return scope.manage(result.value);
+      const bootstrap = bootstrapRes.value;
+      const specJsonHandle = context.newString(specJson);
+      const metaJsonHandle = context.newString(metaJson);
+      let serializeRes: ReturnType<QuickJSContext['callFunction']>;
+      try {
+        serializeRes = context.callFunction(bootstrap, context.undefined, specJsonHandle, metaJsonHandle);
+      } finally {
+        specJsonHandle.dispose();
+        metaJsonHandle.dispose();
+        bootstrap.dispose();
+      }
+      if (serializeRes.error) {
+        serializeRes.error.dispose();
+        if (state.interrupted) throw new Error('SANDBOX_LIMIT: Spec bootstrap exceeded time limit.');
+        throw new Error('SANDBOX_LIMIT: Guest evaluation failed. Check the query, JSON output, and resource limits.');
+      }
+      const specHandle = context.getProp(context.global, 'spec');
+      pooled = { specJson, metaJson, runtime, context, serialize: serializeRes.value, specHandle, state };
+    } catch (error) {
+      context.dispose();
+      runtime.dispose();
+      throw error;
     }
+  }
 
-    const metaJson = serializeMetadata(options.metadata);
-    const bootstrap = unwrap(context.evalCode(`
-      "use strict";
-      (specJson, metaJson) => {
-        const stringify = JSON.stringify;
-        const parse = JSON.parse;
-        const freeze = (value) => {
-          if (value !== null && typeof value === "object") {
-            for (const child of Object.values(value)) freeze(child);
-            Object.freeze(value);
+  let poison = false;
+  const queryStartedAt = performance.now();
+  pooled.state.deadline = queryStartedAt + timeoutMs;
+  pooled.state.interrupted = false;
+
+  try {
+    const { context, serialize, specHandle, state } = pooled;
+    return Scope.withScope((scope) => {
+      function unwrap(result: ReturnType<QuickJSContext["evalCode"]>, errorCode: string): QuickJSHandle {
+        if (result.error) {
+          result.error.dispose();
+          if (state.interrupted) {
+            poison = true;
+            throw new Error(`SANDBOX_TIMEOUT: Query exceeded ${timeoutMs}ms. Narrow the query.`);
           }
-          return value;
-        };
-        const __meta = freeze(parse(metaJson));
-        Object.defineProperty(globalThis, "spec", {
-          value: freeze(parse(specJson)), enumerable: true
-        });
-        ${GUEST_HELPERS_SOURCE}
-        Object.freeze(Object.prototype);
-        Object.freeze(Array.prototype);
-        return (value) => {
-          if (value != null && typeof value.then === "function") return false;
-          const text = stringify(value, null, 2);
-          return text?.length > ${MAX_RESULT_BYTES} ? 0 : text;
-        };
+          throw new Error(`${errorCode}: Guest evaluation failed. Check the query, JSON output, and resource limits.`);
+        }
+        return scope.manage(result.value);
       }
-    `), 'SANDBOX_LIMIT');
-    const specJsonHandle = scope.manage(context.newString(specJson));
-    const metaJsonHandle = scope.manage(context.newString(metaJson));
-    const serialize = unwrap(
-      context.callFunction(bootstrap, context.undefined, specJsonHandle, metaJsonHandle),
-      'SANDBOX_LIMIT'
-    );
 
-    // Measure query execution timeout independently of guest spec parse/freeze bootstrap.
-    phase = 'query';
-    const queryStartedAt = performance.now();
-    deadline = queryStartedAt + timeoutMs;
-    interrupted = false;
-
-    let result = unwrap(context.evalCode(source, 'openapi-query.js', { type: 'global' }), 'SANDBOX_RUNTIME_ERROR');
-    if (context.typeof(result) === 'function') {
-      const specHandle = scope.manage(context.getProp(context.global, 'spec'));
-      result = unwrap(context.callFunction(result, context.undefined, specHandle), 'SANDBOX_RUNTIME_ERROR');
+      let result = unwrap(context.evalCode(source, 'openapi-query.js', { type: 'global' }), 'SANDBOX_RUNTIME_ERROR');
+      if (context.typeof(result) === 'function') {
+        result = unwrap(context.callFunction(result, context.undefined, specHandle), 'SANDBOX_RUNTIME_ERROR');
+      }
+      const json = unwrap(context.callFunction(serialize, context.undefined, result), 'SANDBOX_RESULT_ERROR');
+      if (performance.now() >= state.deadline) {
+        poison = true;
+        throw new Error(`SANDBOX_TIMEOUT: Query exceeded ${timeoutMs}ms.`);
+      }
+      const resultType = context.typeof(json);
+      if (resultType === 'boolean') {
+        throw new Error('SANDBOX_ASYNC_FORBIDDEN: Return a synchronous JSON value.');
+      }
+      const text = resultType === 'string' ? context.getString(json) : undefined;
+      if (resultType === 'number' || (text !== undefined && Buffer.byteLength(text) > MAX_RESULT_BYTES)) {
+        throw new Error(`SANDBOX_LIMIT: Serialized result exceeds ${MAX_RESULT_BYTES} bytes. Narrow the query.`);
+      }
+      return { text, durationMs: Math.round(performance.now() - queryStartedAt) };
+    });
+  } catch (error) {
+    if (reuseHit && !poison) {
+      // Safe to keep frozen context only when query didn't time out.
     }
-    const json = unwrap(context.callFunction(serialize, context.undefined, result), 'SANDBOX_RESULT_ERROR');
-    if (performance.now() >= deadline) throw new Error(`SANDBOX_TIMEOUT: Query exceeded ${timeoutMs}ms.`);
-    const resultType = context.typeof(json);
-    if (resultType === 'boolean') {
-      throw new Error('SANDBOX_ASYNC_FORBIDDEN: Return a synchronous JSON value.');
+    throw error;
+  } finally {
+    if (poison) {
+      disposePooledSandbox(pooled);
+    } else {
+      sandboxPool.push(pooled);
+      while (sandboxPool.length > MAX_POOLED_SANDBOXES) {
+        const evicted = sandboxPool.shift();
+        if (evicted) disposePooledSandbox(evicted);
+      }
     }
-    const text = resultType === 'string' ? context.getString(json) : undefined;
-    if (resultType === 'number' || (text !== undefined && Buffer.byteLength(text) > MAX_RESULT_BYTES)) {
-      throw new Error(`SANDBOX_LIMIT: Serialized result exceeds ${MAX_RESULT_BYTES} bytes. Narrow the query.`);
-    }
-    return { text, durationMs: Math.round(performance.now() - queryStartedAt) };
-  });
+  }
 }
 
 export async function runSandboxQuery(

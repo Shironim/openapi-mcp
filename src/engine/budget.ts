@@ -129,12 +129,12 @@ export function enforceSerializedByteBudget(
     toolName === 'openapi_diagnostics'
       ? [
           'openapi_diagnostics({ spec_path: "openapi.yml", max_bytes: 32768 })',
-          'openapi_inspect({ target: "endpoints", missingErrorContracts: true, limit: 20 })',
+          'openapi_inspect({ target: "endpoints", missing_error_contracts: true, limit: 20 })',
         ]
       : toolName === 'openapi_inspect'
         ? [
-            'openapi_inspect({ target: "endpoints", q: "orders", limit: 20 })',
-            'openapi_inspect({ target: "schemas", q: "User", limit: 20 })',
+            'openapi_inspect({ target: "endpoints", query: "orders", limit: 20 })',
+            'openapi_inspect({ target: "schemas", query: "User", limit: 20 })',
           ]
         : [
             "Object.keys(spec.paths ?? {})",

@@ -43,7 +43,7 @@ export function createExampleHelpers() {
   const hasOwn = (obj: unknown, k: string): boolean =>
     obj != null && Object.hasOwn(obj as object, k);
   const escPtr = (s: string): string =>
-    String(s).replace(/~/g, '~0').replace(/\//g, '~1');
+    s.replace(/~/g, '~0').replace(/\//g, '~1');
 
   const pickPrimaryType = (typeField: unknown): string | undefined => {
     if (typeof typeField === 'string') return typeField;
@@ -215,9 +215,9 @@ export function createExampleHelpers() {
     sourceLocations?: Readonly<Record<string, SourceLocation>>
   ): MergedOperationContract | null => {
     const paths = isRec(spec) && isRec(spec.paths) ? spec.paths : undefined;
-    const pKey = String(path ?? '');
+    const pKey = path;
     const pathItem = paths && hasOwn(paths, pKey) && isRec(paths[pKey]) ? paths[pKey] : undefined;
-    const lowerMethod = String(method ?? '').trim().toLowerCase();
+    const lowerMethod = method.trim().toLowerCase();
     const operation =
       pathItem && hasOwn(pathItem, lowerMethod) && isRec(pathItem[lowerMethod])
         ? pathItem[lowerMethod]

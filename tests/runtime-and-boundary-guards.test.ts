@@ -682,13 +682,13 @@ paths:
       // Passing canonical root with trailing slash must still preserve defaultSpecPath ('custom.yml')
       const diagRes = await client.callTool({
         name: 'openapi_diagnostics',
-        arguments: { root: `${dir}/` },
+        arguments: { workspace_path: `${dir}/` },
       });
       expect(diagRes.isError).toBeFalsy();
       expect(JSON.parse(extractToolText(diagRes)).specPath).toBe(join(realpathSync(dir), 'custom.yml'));
 
       const diagUriRes = await client.readResource({
-        uri: `openapi://spec/diagnostics?root=${encodeURIComponent(`${dir}/`)}`,
+        uri: `openapi://spec/diagnostics?workspace_path=${encodeURIComponent(`${dir}/`)}`,
       });
       expect(JSON.parse((diagUriRes.contents[0] as { text: string }).text).specPath).toBe(
         join(realpathSync(dir), 'custom.yml'),
@@ -707,7 +707,7 @@ paths:
 
       // Unknown URI lists all RESOURCE_TEMPLATES including endpoints/index and schemas/index templates
       await expect(client.readResource({ uri: 'openapi://unknown/resource' })).rejects.toThrow(
-        /openapi:\/\/endpoints\/index\{\?root,spec_path\}.*openapi:\/\/schemas\/index\{\?root,spec_path\}/,
+        /openapi:\/\/endpoints\/index\{\?workspace_path,spec_path\}.*openapi:\/\/schemas\/index\{\?workspace_path,spec_path\}/,
       );
     } finally {
       await Promise.allSettled([client.close(), server.close()]);

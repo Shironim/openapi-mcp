@@ -38,6 +38,7 @@ export interface SpecDiagnosticsReport {
 
 const MAX_DIAGNOSTIC_ISSUES = 200;
 const MAX_DIAGNOSTIC_DEPTH = 128;
+const MUTATING_HTTP_METHODS = new Set(['post', 'put', 'patch', 'delete']);
 
 function extractPathTemplateParams(pathKey: string): string[] {
   const params: string[] = [];
@@ -307,11 +308,13 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
     )
   );
 
+  const usedSecuritySchemes = new Set<string>();
   const checkSecurity = (secField: unknown, pointer: string, location?: SourceLocation) => {
     if (!Array.isArray(secField)) return;
     for (const req of secField) {
       if (!isRecord(req)) continue;
       for (const schemeName of Object.keys(req)) {
+        usedSecuritySchemes.add(schemeName);
         if (!securitySchemes.has(schemeName)) {
           pushIssue({
             severity: 'error',
@@ -451,6 +454,20 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
       const opSecurity = extractSecuritySchemeNames(op.security);
       const effectiveSecurity = opSecurity !== undefined ? opSecurity : globalSecurity;
       const requiresAuth = effectiveSecurity !== undefined && effectiveSecurity.length > 0;
+      if (
+        MUTATING_HTTP_METHODS.has(httpMethod) &&
+        !requiresAuth &&
+        opSecurity === undefined &&
+        securitySchemes.size > 0
+      ) {
+        pushIssue({
+          severity: 'warning',
+          code: 'MUTATING_ENDPOINT_MISSING_SECURITY',
+          message: `Mutating operation ${opLabel} declares no security requirement even though the spec defines securitySchemes. Add security or explicitly set security: [] if intentionally public.`,
+          pointer: opPointer,
+          ...(opLoc ? { location: opLoc } : {}),
+        });
+      }
 
       const responses = isRecord(op.responses) ? op.responses : {};
       const responseCodes = Object.keys(responses);
@@ -491,6 +508,22 @@ export function diagnoseOpenApiSpec(options: LoadOpenApiSpecOptions = {}): SpecD
           }
         }
       }
+    }
+  }
+
+  const securityBasePointer = isRecord(doc.components) && isRecord(doc.components.securitySchemes)
+    ? '/components/securitySchemes'
+    : '/securityDefinitions';
+  for (const schemeName of securitySchemes) {
+    if (!usedSecuritySchemes.has(schemeName)) {
+      const pointer = `${securityBasePointer}/${escapeJsonPointer(schemeName)}`;
+      pushIssue({
+        severity: 'warning',
+        code: 'UNUSED_SECURITY_SCHEME',
+        message: `Security scheme '${schemeName}' is declared but never referenced by global or operation security requirements.`,
+        pointer,
+        ...(locMap.get(pointer) ? { location: locMap.get(pointer) } : {}),
+      });
     }
   }
 

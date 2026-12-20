@@ -20,6 +20,7 @@ export interface SchemaSummaryItem {
   totalProperties?: number;
   enumValues?: unknown[];
   usedBy: string[];
+  uniqueEndpoints: string[];
   sourceLocation?: SourceLocation;
 }
 
@@ -125,6 +126,7 @@ export function buildSchemaIndex(
 
     const usages = schemaUsages?.[name] ?? [];
     const usedBy = usages.map(formatUsage);
+    const uniqueEndpoints = [...new Set(usages.map((u) => `${u.method} ${u.path}`))];
     if (usedBy.length === 0) unusedSchemas.push(name);
 
     const sourceLocation = sourceLocations?.[`${pointerBase}/${escapeJsonPointer(name)}`];
@@ -142,6 +144,7 @@ export function buildSchemaIndex(
         : {}),
       ...(enumValues && enumValues.length > 0 ? { enumValues } : {}),
       usedBy,
+      uniqueEndpoints,
       ...(sourceLocation ? { sourceLocation } : {}),
     });
   }
