@@ -103,6 +103,16 @@ function extractErrorCode(text: string): string | undefined {
   return match?.[1];
 }
 
+function redactSecrets(message: string): string {
+  return message
+    .replace(/\b(Bearer\s+)[A-Za-z0-9._~+/=-]{12,}/gi, '$1[REDACTED]')
+    .replace(/\b(sk-[A-Za-z0-9_-]{16,})\b/g, '[REDACTED]')
+    .replace(/\b(gh[pousr]_[A-Za-z0-9]{20,})\b/g, '[REDACTED]')
+    .replace(/\b(AKIA[0-9A-Z]{16})\b/g, '[REDACTED]')
+    .replace(/([a-z][a-z0-9+.-]*:\/\/[^:\s/@]+:)[^@\s]+@/gi, '$1[REDACTED]@')
+    .replace(/-----BEGIN [A-Z ]*PRIVATE KEY-----[\s\S]*?(?:-----END [A-Z ]*PRIVATE KEY-----|$)/g, '[REDACTED_PRIVATE_KEY]');
+}
+
 export class OpenApiTelemetry {
   public static readonly MAX_LOG_SIZE_BYTES = 2 * 1024 * 1024;
   public static readonly MAX_EVENT_BYTES = 4096;
@@ -139,7 +149,7 @@ export class OpenApiTelemetry {
         ? meta.errorCode ?? extractErrorCode(combinedText.trim()) ?? 'TOOL_ERROR'
         : undefined;
       const safeErrorMsg = isError
-        ? (meta.errorMessage ?? combinedText.trim().split('\n')[0] ?? 'Tool failed').slice(0, 256)
+        ? redactSecrets((meta.errorMessage ?? combinedText.trim().split('\n')[0] ?? 'Tool failed')).slice(0, 256)
         : undefined;
 
       const sc = (response as { structuredContent?: Record<string, unknown> }).structuredContent;

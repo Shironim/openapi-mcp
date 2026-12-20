@@ -145,7 +145,7 @@ export function getOpenApiPrompt(
               text: [
                 `Review contract changes between '${basePath}' and '${targetPath}':`,
                 '1. If you are unsure of the spec paths in this workspace, read `openapi://specs/catalog` first.',
-                `2. Call \`openapi_diff\` with \`base_spec_path\`: ${JSON.stringify(basePath)} and \`target_spec_path\`: ${JSON.stringify(targetPath)} (plus optional \`root\` / \`max_bytes\`) to classify \`breaking\` vs \`nonBreaking\` changes.`,
+                `2. Call \`openapi_diff\` with \`base_spec_path\`: ${JSON.stringify(basePath)} and \`target_spec_path\`: ${JSON.stringify(targetPath)} (plus optional \`workspace_path\` / \`max_bytes\`) to classify \`breaking\` vs \`nonBreaking\` changes.`,
                 '3. For each breaking change, read `openapi://schemas/index` or call `openapi_query` with `helpers.op(method, path)` / `helpers.schemaRefs(name)` to assess caller blast radius and propose backward-compatible migrations.',
               ].join('\n'),
             },

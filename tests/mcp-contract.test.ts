@@ -192,7 +192,7 @@ describe('MCP Protocol Contract (InMemoryTransport)', () => {
 
       const queryTool = tools[0]!;
       const props = queryTool.inputSchema.properties as Record<string, unknown>;
-      expect(Object.keys(props).sort()).toEqual(['code', 'max_bytes', 'root', 'spec_path']);
+      expect(Object.keys(props).sort()).toEqual(['code', 'max_bytes', 'spec_path', 'workspace_path']);
       expect(queryTool.inputSchema.required).toEqual(['code']);
 
       const diffTool = tools[1]!;
@@ -201,8 +201,8 @@ describe('MCP Protocol Contract (InMemoryTransport)', () => {
         'base_spec_path',
         'include_non_breaking',
         'max_bytes',
-        'root',
         'target_spec_path',
+        'workspace_path',
       ]);
       expect((diffTool.inputSchema.required as string[]).sort()).toEqual(['base_spec_path', 'target_spec_path']);
     } finally {
@@ -250,14 +250,14 @@ describe('MCP Protocol Contract (InMemoryTransport)', () => {
     };
     try {
       expect((await client.listResourceTemplates()).resourceTemplates[0]?.uriTemplate).toContain(search);
-      const first = await read(search + '?q=H&limit=1');
+      const first = await read(search + '?query=H&limit=1');
       expect(first.totalMatches).toBe(2);
       expect(first.endpoints[0].errorBodies['422'].schemaMediaTypes).toEqual(['application/problem+json']);
       const second = await read(first.nextUri);
       expect(second.endpoints.map((entry: { path: string }) => entry.path)).toEqual(['/health']);
       expect(second.nextUri).toBeNull();
-      expect((await read(search + '?tag=checkout&operationId=CREATEORDER')).totalMatches).toBe(1);
-      expect((await read(search + '?tag=checkout&q=missing')).totalMatches).toBe(0);
+      expect((await read(search + '?tag=checkout&operation_id=CREATEORDER')).totalMatches).toBe(1);
+      expect((await read(search + '?tag=checkout&query=missing')).totalMatches).toBe(0);
       await expect(read(search + '?limit=0')).rejects.toThrow();
     } finally {
       await close();
@@ -381,7 +381,7 @@ describe('MCP Protocol Contract (InMemoryTransport)', () => {
           }
 
           // Anti-prompt-drift: every backticked parameter name called out must exist
-          for (const param of ['code', 'spec_path', 'root', 'max_bytes', 'base_spec_path', 'target_spec_path']) {
+          for (const param of ['code', 'spec_path', 'workspace_path', 'max_bytes', 'base_spec_path', 'target_spec_path']) {
             if (fullText.includes(`\`${param}\``)) {
               expect(toolParamNames.has(param)).toBe(true);
             }
@@ -477,7 +477,7 @@ describe('MCP Protocol Contract (InMemoryTransport)', () => {
       expect(JSON.parse(extractToolText(alternate))).toBe('Alternate');
       const outside = await client.callTool({
         name: 'openapi_query',
-        arguments: { root: otherRoot, code: 'spec.info.title' },
+        arguments: { workspace_path: otherRoot, code: 'spec.info.title' },
       });
       expect(outside.isError).toBe(true);
       expect(extractToolText(outside)).toContain('PATH_TRAVERSAL_DENIED');
@@ -773,47 +773,47 @@ paths:
     const { client, close } = await connectClientServer(parentRoot);
     try {
       const encodedSub = encodeURIComponent(serviceRoot);
-      const catalogRes = await client.readResource({ uri: `openapi://specs/catalog?root=${encodedSub}` });
+      const catalogRes = await client.readResource({ uri: `openapi://specs/catalog?workspace_path=${encodedSub}` });
       expect(JSON.parse((catalogRes.contents[0] as { text: string }).text).specPaths).toEqual(['openapi.yml']);
 
-      const indexRes = await client.readResource({ uri: `openapi://endpoints/index?root=${encodedSub}` });
+      const indexRes = await client.readResource({ uri: `openapi://endpoints/index?workspace_path=${encodedSub}` });
       expect(JSON.parse((indexRes.contents[0] as { text: string }).text).title).toBe('Orders Service');
 
-      const diagRes = await client.readResource({ uri: `openapi://spec/diagnostics?root=${encodedSub}` });
+      const diagRes = await client.readResource({ uri: `openapi://spec/diagnostics?workspace_path=${encodedSub}` });
       expect(JSON.parse((diagRes.contents[0] as { text: string }).text).issues.some((i: { code: string }) => i.code === 'MISSING_ERROR_CONTRACT')).toBe(true);
 
       await expect(
-        client.readResource({ uri: `openapi://specs/catalog?root=${encodeURIComponent(outsideRoot)}` })
+        client.readResource({ uri: `openapi://specs/catalog?workspace_path=${encodeURIComponent(outsideRoot)}` })
       ).rejects.toThrow(/PATH_TRAVERSAL_DENIED/);
 
       const diagTool = await client.callTool({
         name: 'openapi_diagnostics',
-        arguments: { root: serviceRoot },
+        arguments: { workspace_path: serviceRoot },
       });
       expect(diagTool.isError).toBeFalsy();
       expect(JSON.parse(extractToolText(diagTool)).issues.some((i: { code: string }) => i.code === 'MISSING_ERROR_CONTRACT')).toBe(true);
 
       const inspectCatalog = await client.callTool({
         name: 'openapi_inspect',
-        arguments: { target: 'catalog', root: parentRoot },
+        arguments: { target: 'catalog', workspace_path: parentRoot },
       });
       expect(JSON.parse(extractToolText(inspectCatalog)).specPaths).toEqual(['apps/orders/openapi.yml']);
 
       const inspectEndpoints = await client.callTool({
         name: 'openapi_inspect',
-        arguments: { target: 'endpoints', root: serviceRoot, q: 'orders' },
+        arguments: { target: 'endpoints', workspace_path: serviceRoot, query: 'orders' },
       });
       expect(JSON.parse(extractToolText(inspectEndpoints)).totalMatches).toBe(1);
 
       const inspectSchemas = await client.callTool({
         name: 'openapi_inspect',
-        arguments: { target: 'schemas', root: serviceRoot, unusedOnly: false },
+        arguments: { target: 'schemas', workspace_path: serviceRoot, unused_only: false },
       });
       expect(JSON.parse(extractToolText(inspectSchemas)).schemas[0]?.name).toBe('Order');
 
       const blockedTool = await client.callTool({
         name: 'openapi_diagnostics',
-        arguments: { root: outsideRoot },
+        arguments: { workspace_path: outsideRoot },
       });
       expect(blockedTool.isError).toBe(true);
       expect(extractToolText(blockedTool)).toContain('PATH_TRAVERSAL_DENIED');
@@ -821,7 +821,7 @@ paths:
       // Non-breaking specPath surfacing via helpers.meta() and second content block
       const metaQuery = await client.callTool({
         name: 'openapi_query',
-        arguments: { root: serviceRoot, code: 'helpers.meta()' },
+        arguments: { workspace_path: serviceRoot, code: 'helpers.meta()' },
       });
       expect(metaQuery.isError).toBeFalsy();
       expect(JSON.parse(extractToolText(metaQuery)).specPath).toBe('openapi.yml');

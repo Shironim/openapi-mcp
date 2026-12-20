@@ -10,7 +10,8 @@ import {
   RootsListChangedNotificationSchema,
 } from '@modelcontextprotocol/sdk/types.js';
 import { z } from 'zod';
-import { OPENAPI_MCP_VERSION } from '../version.js';
+import packageInfo from '../../package.json' with { type: 'json' };
+const OPENAPI_MCP_VERSION: string = packageInfo.version;
 import { MAX_RESULT_BYTES, enforceSerializedByteBudget } from '../engine/budget.js';
 import {
   DEFAULT_MAX_BYTES,
@@ -50,7 +51,7 @@ const INSPECT_NAME = 'openapi_inspect';
 
 export const OPENAPI_MCP_INSTRUCTIONS = [
   'Use openapi-mcp in local Code Mode (index-first, lazy-expand on demand):',
-  '1. Monorepos: list specs via `openapi://specs/catalog` or `openapi_inspect({ target: "catalog" })`, then pass `root`/`spec_path` consistently.',
+  '1. Monorepos: list specs via `openapi://specs/catalog` or `openapi_inspect({ target: "catalog" })`, then pass `workspace_path`/`spec_path` consistently.',
   '2. Index first: browse endpoints (`openapi://endpoints/index`, `openapi://endpoints/search`, or `openapi_inspect({ target: "endpoints" })` with O(endpoints) lazy load and filters) for 2xx/4xx/5xx status codes, auth schemes, and `sourceLocation`; browse schemas and reverse usage via `openapi://schemas/index`, `openapi://schemas/search`, or `openapi_inspect({ target: "schemas" })`.',
   '3. Expand or query: lazily expand one operation/schema via `openapi_inspect({ pointer: "/paths/~1users/get" })` before full-spec queries, or run `openapi_query` with targeted JS against resolved `spec` and `helpers` (`helpers.op`, `helpers.example`, `helpers.schemaRefs`, `helpers.meta`).',
   '4. Validate & diff: run contract health checks via `openapi_diagnostics` / `openapi://spec/diagnostics`, and compare two local specs (`base_spec_path` vs `target_spec_path`) via `openapi_diff` for breaking vs non-breaking changes.',
@@ -62,7 +63,7 @@ const QueryArgsSchema = z.strictObject({
     "JavaScript expression or function body evaluated against `spec` and read-only `helpers` (op, example, schemaRefs, meta), e.g. helpers.op('POST', '/orders') or spec.paths['/users']?.get?.responses."
   ),
   spec_path: z.string().regex(/\S/).optional().describe('Optional path to the OpenAPI spec inside the selected workspace.'),
-  root: z.string().regex(/\S/).optional().describe('Workspace for this query. When a server root is configured, this path must remain within it.'),
+  workspace_path: z.string().regex(/\S/).optional().describe('Workspace for this query. When a server root is configured, this path must remain within it.'),
   max_bytes: z.number().int().min(1).max(MAX_RESULT_BYTES).optional().describe(
     `UTF-8 budget for successful query JSON (default: ${DEFAULT_MAX_BYTES}).`
   ),
@@ -71,7 +72,7 @@ const QueryArgsSchema = z.strictObject({
 const DiffArgsSchema = z.strictObject({
   base_spec_path: z.string().regex(/\S/).describe('Path to the baseline OpenAPI spec inside the workspace.'),
   target_spec_path: z.string().regex(/\S/).describe('Path to the target/updated OpenAPI spec inside the workspace.'),
-  root: z.string().regex(/\S/).optional().describe('Workspace for both specs. When a server root is configured, this path must remain within it.'),
+  workspace_path: z.string().regex(/\S/).optional().describe('Workspace for both specs. When a server root is configured, this path must remain within it.'),
   include_non_breaking: z.boolean().optional().describe('Set false to return breaking items and aggregate non-breaking counts only (default: true).'),
   max_bytes: z.number().int().min(1).max(MAX_RESULT_BYTES).optional().describe(
     `UTF-8 budget for diff JSON (default: ${DEFAULT_MAX_BYTES}).`
@@ -79,7 +80,7 @@ const DiffArgsSchema = z.strictObject({
 });
 
 const DiagnosticsArgsSchema = z.strictObject({
-  root: z.string().regex(/\S/).optional().describe('Workspace root directory. When a server root is configured, this path must remain within it.'),
+  workspace_path: z.string().regex(/\S/).optional().describe('Workspace root directory. When a server root is configured, this path must remain within it.'),
   spec_path: z.string().regex(/\S/).optional().describe('Optional path to the OpenAPI spec inside the selected workspace.'),
   max_bytes: z.number().int().min(1).max(MAX_RESULT_BYTES).optional().describe(
     `UTF-8 budget for diagnostics JSON (default: ${DEFAULT_MAX_BYTES}).`
@@ -90,16 +91,16 @@ const InspectArgsSchema = z.strictObject({
   target: z.enum(['catalog', 'endpoints', 'schemas']).default('endpoints').describe(
     "Inspection target: 'catalog' (workspace OpenAPI files), 'endpoints' (index/search), or 'schemas' (components/definitions index/search)."
   ),
-  root: z.string().regex(/\S/).optional().describe('Workspace root directory. When a server root is configured, this path must remain within it.'),
+  workspace_path: z.string().regex(/\S/).optional().describe('Workspace root directory. When a server root is configured, this path must remain within it.'),
   spec_path: z.string().regex(/\S/).optional().describe('Optional path to the OpenAPI spec inside the selected workspace (used for endpoints/schemas).'),
-  q: z.string().trim().optional().describe('Case-insensitive substring search filter.'),
+  query: z.string().trim().optional().describe('Case-insensitive substring search filter.'),
   tag: z.string().trim().optional().describe('Exact tag filter (endpoints target).'),
   method: z.string().trim().min(1).optional().describe('HTTP method filter (endpoints target).'),
-  pathPrefix: z.string().trim().min(1).optional().describe('Path prefix filter (endpoints target).'),
-  operationId: z.string().trim().optional().describe('Exact operationId filter (endpoints target).'),
-  missingErrorContracts: z.boolean().optional().describe('Filter endpoints missing (true) or having (false) 4xx/5xx error responses.'),
-  usedByPath: z.string().trim().optional().describe('Filter schemas used by endpoints matching this path substring (schemas target).'),
-  unusedOnly: z.boolean().optional().describe('Filter schemas with zero (true) or >=1 (false) endpoint usages (schemas target).'),
+  path_prefix: z.string().trim().min(1).optional().describe('Path prefix filter (endpoints target).'),
+  operation_id: z.string().trim().optional().describe('Exact operationId filter (endpoints target).'),
+  missing_error_contracts: z.boolean().optional().describe('Filter endpoints missing (true) or having (false) 4xx/5xx error responses.'),
+  used_by_path: z.string().trim().optional().describe('Filter schemas used by endpoints matching this path substring (schemas target).'),
+  unused_only: z.boolean().optional().describe('Filter schemas with zero (true) or >=1 (false) endpoint usages (schemas target).'),
   pointer: z.string().trim().min(1).optional().describe('Optional JSON Pointer (e.g. "/paths/~1users/get" or "/components/schemas/Order") for lazy single-subtree expansion.'),
   offset: z.number().int().min(0).default(0).describe('Pagination offset (default: 0).'),
   limit: z.number().int().min(1).max(100).optional().describe('Maximum items per page when filtering or paginating (default: 20 when paginated).'),
@@ -133,7 +134,7 @@ export const OPENAPI_TOOLS = [
   {
     name: DIAGNOSTICS_NAME,
     description:
-      'Run multi-issue contract diagnostics on a local OpenAPI spec (broken $refs, duplicate operationIds, undeclared path params, unknown security schemes, missing error/auth contracts) with explicit `root` and `spec_path` support.',
+      'Run multi-issue contract diagnostics on a local OpenAPI spec (broken $refs, duplicate operationIds, undeclared path params, unknown security schemes, missing error/auth contracts) with explicit `workspace_path` and `spec_path` support.',
     inputSchema: z.toJSONSchema(DiagnosticsArgsSchema),
     annotations: READ_ONLY_ANNOTATIONS,
   },
@@ -233,10 +234,10 @@ function buildActionableToolError(err: unknown, toolName: string = QUERY_NAME): 
   let recoveryHint: string;
   if (rawMessage.startsWith('SPEC_NOT_FOUND:') || rawMessage.startsWith('SPEC_FILE_NOT_FOUND:')) {
     recoveryHint =
-      'Pass `root` pointing to the repository root and/or `spec_path` (e.g. `spec_path: "api/openapi.yml"`).';
+      'Pass `workspace_path` pointing to the repository root and/or `spec_path` (e.g. `spec_path: "api/openapi.yml"`).';
   } else if (rawMessage.startsWith('PATH_TRAVERSAL_DENIED:') || rawMessage.startsWith('REMOTE_REF_DENIED:')) {
     recoveryHint =
-      'Ensure `spec_path` and all `$ref` targets remain local files inside the configured workspace `root`.';
+      'Ensure `spec_path` and all `$ref` targets remain local files inside the configured `workspace_path`.';
   } else if (rawMessage.startsWith('SANDBOX_FORBIDDEN_API:')) {
     recoveryHint =
       'Use pure synchronous JS reads on `spec` without Node/Bun/network globals, e.g. `{ code: "spec.paths[\'/users\']?.get?.responses" }`.';
@@ -248,16 +249,16 @@ function buildActionableToolError(err: unknown, toolName: string = QUERY_NAME): 
       'Check endpoint/schema keys via `openapi://endpoints/index` or `{ code: "Object.keys(spec.paths ?? {})" }`, then retry with valid JS such as `{ code: "spec.paths[\'/users\']?.post" }`.';
   } else if (toolName === INSPECT_NAME) {
     recoveryHint =
-      'Verify `openapi_inspect` arguments (`target`, optional `pointer`, `spec_path`, `root`, `offset`, `limit`, `max_bytes`). Example: `openapi_inspect({ target: "endpoints", q: "users" })` or `openapi_inspect({ pointer: "/paths/~1users/get" })`.';
+      'Verify `openapi_inspect` arguments (`target`, optional `pointer`, `spec_path`, `workspace_path`, `offset`, `limit`, `max_bytes`). Example: `openapi_inspect({ target: "endpoints", query: "users" })` or `openapi_inspect({ pointer: "/paths/~1users/get" })`.';
   } else if (toolName === DIFF_NAME) {
     recoveryHint =
       'Verify `base_spec_path` and `target_spec_path` inside the workspace. Example: `openapi_diff({ base_spec_path: "openapi.yml", target_spec_path: "docs/openapi.yml" })`.';
   } else if (toolName === DIAGNOSTICS_NAME) {
     recoveryHint =
-      'Verify `root` and optional `spec_path`. Example: `openapi_diagnostics({ spec_path: "openapi.yml" })`.';
+      'Verify `workspace_path` and optional `spec_path`. Example: `openapi_diagnostics({ spec_path: "openapi.yml" })`.';
   } else {
     recoveryHint =
-      'Verify arguments (`code`, optional `spec_path`, `root`, `max_bytes`). Example: `openapi_query({ code: "spec.paths[\'/users\']?.get?.responses" })`.';
+      'Verify arguments (`code`, optional `spec_path`, `workspace_path`, `max_bytes`). Example: `openapi_query({ code: "spec.paths[\'/users\']?.get?.responses" })`.';
   }
 
   return {
@@ -372,7 +373,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
     getSchemaIndex,
   });
 
-  server.setRequestHandler(ListPromptsRequestSchema, async () => ({
+  server.setRequestHandler(ListPromptsRequestSchema, () => ({
     prompts: OPENAPI_PROMPTS.map((p) => ({
       name: p.name,
       title: p.title,
@@ -381,11 +382,11 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
     })),
   }));
 
-  server.setRequestHandler(GetPromptRequestSchema, async (request) =>
+  server.setRequestHandler(GetPromptRequestSchema, (request) =>
     getOpenApiPrompt(request.params.name, request.params.arguments)
   );
 
-  server.setRequestHandler(ListToolsRequestSchema, async () => ({
+  server.setRequestHandler(ListToolsRequestSchema, () => ({
     tools: OPENAPI_TOOLS.map((t) => ({
       name: t.name,
       description: t.description,
@@ -443,7 +444,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
             'openapi_diff({ base_spec_path: "openapi.yml", target_spec_path: "docs/openapi.yml" })'
           );
         }
-        const { base_spec_path, target_spec_path, root, include_non_breaking, max_bytes } = parsed.data;
+        const { base_spec_path, target_spec_path, workspace_path: root, include_non_breaking, max_bytes } = parsed.data;
         try {
           const baseLoaded = readSpecWithTelemetry(root, base_spec_path);
           const targetLoaded = readSpecWithTelemetry(root, target_spec_path);
@@ -462,10 +463,10 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
         if (!parsed.success) {
           return formatInvalidArgsError(
             parsed.error,
-            'openapi_diagnostics({ root: "/path/to/repo", spec_path: "openapi.yml" })'
+            'openapi_diagnostics({ workspace_path: "/path/to/repo", spec_path: "openapi.yml" })'
           );
         }
-        const { root, spec_path, max_bytes } = parsed.data;
+        const { workspace_path: root, spec_path, max_bytes } = parsed.data;
         try {
           const baseRoot = getDefaultRoot();
           const targetRoot = root ?? baseRoot;
@@ -513,21 +514,21 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
         if (!parsed.success) {
           return formatInvalidArgsError(
             parsed.error,
-            'openapi_inspect({ target: "endpoints", root: "/path/to/repo", q: "orders", limit: 20 })'
+            'openapi_inspect({ target: "endpoints", workspace_path: "/path/to/repo", query: "orders", limit: 20 })'
           );
         }
         const {
           target,
-          root,
+          workspace_path: root,
           spec_path,
-          q,
+          query: q,
           tag,
           method,
-          pathPrefix,
-          operationId,
-          missingErrorContracts,
-          usedByPath,
-          unusedOnly,
+          path_prefix: pathPrefix,
+          operation_id: operationId,
+          missing_error_contracts: missingErrorContracts,
+          used_by_path: usedByPath,
+          unused_only: unusedOnly,
           pointer,
           offset,
           limit,
@@ -690,7 +691,7 @@ export function createOpenApiMcpServer(options: OpenApiMcpServerOptions = {}): S
         return formatInvalidArgsError(parsed.error, `openapi_query({ code: "spec.paths['/users']?.get?.responses" })`);
       }
 
-      const { code, spec_path, root, max_bytes } = parsed.data;
+      const { code, spec_path, workspace_path: root, max_bytes } = parsed.data;
       try {
         const loaded = readSpecWithTelemetry(root, spec_path);
         const relSpecPath = getRelativeSpecPath(loaded);

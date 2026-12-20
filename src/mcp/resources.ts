@@ -27,7 +27,7 @@ const DIAGNOSTICS_URI = 'openapi://spec/diagnostics';
 const CATALOG_URI = 'openapi://specs/catalog';
 const INDEX_SOFT_MAX_BYTES = 64 * 1024;
 
-const RootParams = z.strictObject({ root: z.string().trim().min(1).optional() });
+const RootParams = z.strictObject({ workspace_path: z.string().trim().min(1).optional() });
 const SpecParams = RootParams.extend({ spec_path: z.string().trim().min(1).optional() });
 const BooleanParam = z.enum(['true', 'false']).transform((v) => v === 'true');
 const PaginationParams = {
@@ -35,18 +35,18 @@ const PaginationParams = {
   limit: z.string().regex(/^\d+$/).pipe(z.coerce.number<string>().int().min(1).max(100)).default(20),
 };
 const SearchParams = SpecParams.extend({
-  q: z.string().trim().optional(),
+  query: z.string().trim().optional(),
   tag: z.string().trim().optional(),
   method: z.string().trim().min(1).optional(),
-  pathPrefix: z.string().trim().min(1).optional(),
-  operationId: z.string().trim().optional(),
-  missingErrorContracts: BooleanParam.optional(),
+  path_prefix: z.string().trim().min(1).optional(),
+  operation_id: z.string().trim().optional(),
+  missing_error_contracts: BooleanParam.optional(),
   ...PaginationParams,
 });
 const SchemaSearchParams = SpecParams.extend({
-  q: z.string().trim().optional(),
-  usedByPath: z.string().trim().optional(),
-  unusedOnly: BooleanParam.optional(),
+  query: z.string().trim().optional(),
+  used_by_path: z.string().trim().optional(),
+  unused_only: BooleanParam.optional(),
   ...PaginationParams,
 });
 
@@ -82,41 +82,41 @@ export const OPENAPI_RESOURCES = [
 
 const RESOURCE_TEMPLATES = [
   {
-    uriTemplate: SEARCH_URI + '{?q,tag,method,pathPrefix,operationId,missingErrorContracts,offset,limit,root,spec_path}',
+    uriTemplate: SEARCH_URI + '{?query,tag,method,path_prefix,operation_id,missing_error_contracts,offset,limit,workspace_path,spec_path}',
     name: 'Search endpoint index',
     description:
-      'Search method, path, summary, tags or operationId by substring. Optional exact tag, method, pathPrefix, operationId, and missingErrorContracts filters. Case-insensitive. Follow nextUri for more.',
+      'Search method, path, summary, tags or operation_id by substring. Optional exact tag, method, path_prefix, operation_id, and missing_error_contracts filters. Case-insensitive. Follow nextUri for more.',
     mimeType: 'application/json',
   },
   {
-    uriTemplate: INDEX_URI + '{?root,spec_path}',
+    uriTemplate: INDEX_URI + '{?workspace_path,spec_path}',
     name: 'Selected endpoint index',
-    description: 'Read the full soft-capped endpoint index for an explicit workspace root and spec_path.',
+    description: 'Read the full soft-capped endpoint index for an explicit workspace_path and spec_path.',
     mimeType: 'application/json',
   },
   {
-    uriTemplate: SCHEMAS_SEARCH_URI + '{?q,usedByPath,unusedOnly,offset,limit,root,spec_path}',
+    uriTemplate: SCHEMAS_SEARCH_URI + '{?query,used_by_path,unused_only,offset,limit,workspace_path,spec_path}',
     name: 'Search component schemas',
     description:
       'Search components.schemas by name, property, or description, filter by endpoint path usage or unused schemas. Follow nextUri for more.',
     mimeType: 'application/json',
   },
   {
-    uriTemplate: SCHEMAS_INDEX_URI + '{?root,spec_path}',
+    uriTemplate: SCHEMAS_INDEX_URI + '{?workspace_path,spec_path}',
     name: 'Selected component schemas index',
-    description: 'Read the full soft-capped components.schemas/definitions index for an explicit workspace root and spec_path.',
+    description: 'Read the full soft-capped components.schemas/definitions index for an explicit workspace_path and spec_path.',
     mimeType: 'application/json',
   },
   {
-    uriTemplate: DIAGNOSTICS_URI + '{?root,spec_path}',
+    uriTemplate: DIAGNOSTICS_URI + '{?workspace_path,spec_path}',
     name: 'Selected spec diagnostics',
-    description: 'Run single-pass validation diagnostics on an explicit workspace root and spec_path.',
+    description: 'Run single-pass validation diagnostics on an explicit workspace_path and spec_path.',
     mimeType: 'application/json',
   },
   {
-    uriTemplate: CATALOG_URI + '{?root}',
-    name: 'Workspace OpenAPI files for root',
-    description: 'Discover conventional OpenAPI entry filenames inside an explicit workspace root.',
+    uriTemplate: CATALOG_URI + '{?workspace_path}',
+    name: 'Workspace OpenAPI files for workspace_path',
+    description: 'Discover conventional OpenAPI entry filenames inside an explicit workspace_path.',
     mimeType: 'application/json',
   },
 ] as const;
@@ -125,10 +125,10 @@ function jsonResource(uri: string, text: string) {
   return { contents: [{ uri, mimeType: 'application/json', text }] };
 }
 
-function buildPaginatedResponse<T>(
+function buildPaginatedResponse(
   uri: string,
   url: URL,
-  page: T & { totalMatches: number },
+  page: Record<string, unknown> & { totalMatches: number },
   pageLength: number,
   offset: number,
   limitErrorMessage: string
@@ -172,11 +172,11 @@ export interface ResourceHandlerContext {
 }
 
 export function registerResourceHandlers(server: Server, ctx: ResourceHandlerContext): void {
-  server.setRequestHandler(ListResourcesRequestSchema, async () => ({
+  server.setRequestHandler(ListResourcesRequestSchema, () => ({
     resources: OPENAPI_RESOURCES.map((r) => ({ ...r })),
   }));
 
-  server.setRequestHandler(ListResourceTemplatesRequestSchema, async () => ({
+  server.setRequestHandler(ListResourceTemplatesRequestSchema, () => ({
     resourceTemplates: RESOURCE_TEMPLATES.map((t) => ({ ...t })),
   }));
 
@@ -192,8 +192,8 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
 
     if (isCatalog) {
       const url = new URL(uri);
-      const { root } = RootParams.parse(Object.fromEntries(url.searchParams));
-      const targetRoot = assertWorkspaceRoot(root ?? ctx.getDefaultRoot(), ctx.configuredRoot);
+      const { workspace_path } = RootParams.parse(Object.fromEntries(url.searchParams));
+      const targetRoot = assertWorkspaceRoot(workspace_path ?? ctx.getDefaultRoot(), ctx.configuredRoot);
       const catalog = scanWorkspaceSpecs(targetRoot);
       const payload = catalog.skippedDirCount > 0
         ? {
@@ -220,13 +220,13 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
     const schemaFilters = isSchemaSearch ? SchemaSearchParams.parse(params) : undefined;
     const selected = endpointFilters ?? schemaFilters ?? SpecParams.parse(params);
     const defaultRoot = ctx.getDefaultRoot();
-    const targetRoot = selected.root ?? defaultRoot;
+    const targetRoot = selected.workspace_path ?? defaultRoot;
 
     try {
       if (isDiagnostics) {
         const effectiveSpec =
           selected.spec_path ??
-          resolveEffectiveDefaultSpec(selected.root, defaultRoot, ctx.defaultSpec, ctx.configuredRoot);
+          resolveEffectiveDefaultSpec(selected.workspace_path, defaultRoot, ctx.defaultSpec, ctx.configuredRoot);
         const report = diagnoseOpenApiSpec({
           rootDir: targetRoot,
           specPath: effectiveSpec,
@@ -239,12 +239,18 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
         return jsonResource(uri, text);
       }
 
-      const loaded = ctx.readSpec(selected.root, selected.spec_path);
+      const loaded = ctx.readSpec(selected.workspace_path, selected.spec_path);
 
       if (isSchemaIndex || isSchemaSearch) {
         const schemaIndex = ctx.getSchemaIndex(loaded);
         if (schemaFilters) {
-          const page = searchSchemas(schemaIndex.schemas, schemaFilters);
+          const page = searchSchemas(schemaIndex.schemas, {
+            q: schemaFilters.query,
+            usedByPath: schemaFilters.used_by_path,
+            unusedOnly: schemaFilters.unused_only,
+            offset: schemaFilters.offset,
+            limit: schemaFilters.limit,
+          });
           return buildPaginatedResponse(
             uri,
             url,
@@ -260,13 +266,22 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
           schemaIndex,
           schemaIndex.totalSchemas,
           'schema',
-          'q, usedByPath, unusedOnly'
+          'query, used_by_path, unused_only'
         );
       }
 
       const index = ctx.getEndpointIndex(loaded);
       if (endpointFilters) {
-        const page = searchEndpoints(index.endpoints, endpointFilters);
+        const page = searchEndpoints(index.endpoints, {
+          q: endpointFilters.query,
+          tag: endpointFilters.tag,
+          method: endpointFilters.method,
+          pathPrefix: endpointFilters.path_prefix,
+          operationId: endpointFilters.operation_id,
+          missingErrorContracts: endpointFilters.missing_error_contracts,
+          offset: endpointFilters.offset,
+          limit: endpointFilters.limit,
+        });
         return buildPaginatedResponse(
           uri,
           url,
@@ -282,7 +297,7 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
         index,
         index.totalEndpoints,
         'endpoint',
-        'q, tag, method, pathPrefix'
+        'query, tag, method, path_prefix'
       );
     } catch (err) {
       const message = err instanceof Error ? err.message : String(err);
@@ -302,7 +317,7 @@ export function registerResourceHandlers(server: Server, ctx: ResourceHandlerCon
               checkedCandidates: selected.spec_path || ctx.defaultSpec
                 ? [selected.spec_path ?? ctx.defaultSpec]
                 : [...DEFAULT_SPEC_CANDIDATES],
-              hint: 'Pass ?root=<repo_dir>&spec_path=<path>, read openapi://specs/catalog?root=<repo_dir>, or call openapi_inspect / openapi_diagnostics.',
+              hint: 'Pass ?workspace_path=<repo_dir>&spec_path=<path>, read openapi://specs/catalog?workspace_path=<repo_dir>, or call openapi_inspect / openapi_diagnostics.',
             },
             null,
             2

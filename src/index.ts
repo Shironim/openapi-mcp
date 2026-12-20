@@ -500,7 +500,7 @@ const isDirectExecution = (() => {
 if (isDirectExecution) {
   const argv = process.argv.slice(2);
   try {
-    const parsed = parseCliArgs(argv, Boolean(process.stdin.isTTY));
+    const parsed = parseCliArgs(argv, process.stdin.isTTY);
     if (parsed.action === 'help') {
       writeStderr(getHelpText());
       process.exit(0);
