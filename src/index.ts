@@ -18,6 +18,11 @@ import {
   type OpenApiMcpServerOptions,
 } from './mcp/server.js';
 import { runOpenApiMcpUpdate, type SelfUpdateOptions } from './cli/update.js';
+import {
+  parseOpenApiHarnesses,
+  runOpenApiInitCommand,
+  type InitCliOptions,
+} from './cli/init.js';
 import { formatOpenApiStatsText, OpenApiTelemetry } from './telemetry/telemetry.js';
 
 export * from './engine/index.js';
@@ -52,6 +57,7 @@ function getHelpText(): string {
     '  check                         Validate an OpenAPI spec and report contract issues',
     '  diff <base> <target>          Compare two OpenAPI specs for breaking changes',
     '  stats                         Show persisted MCP telemetry and context savings (--root, --days, --json)',
+    '  init [--harness <list>]       Install use-openapi-mcp SKILL.md and MCP config (antigravity,claude,codex,opencode,all)',
     '  update [version]              Update openapi-mcp to latest (or specified) version (--check, --json)',
     '',
     'Options:',
@@ -129,6 +135,7 @@ export type ParsedCliCommand =
   | { action: 'check'; options: CheckCliOptions }
   | { action: 'diff'; options: DiffCliOptions }
   | { action: 'stats'; options: StatsCliOptions }
+  | { action: 'init'; options: InitCliOptions }
   | { action: 'update'; options: SelfUpdateOptions };
 
 export function parseCliArgs(argv: string[], isTTY: boolean): ParsedCliCommand {
@@ -211,6 +218,28 @@ export function parseCliArgs(argv: string[], isTTY: boolean): ParsedCliCommand {
         json,
       },
     };
+  }
+
+  if (argv[0] === 'init') {
+    const initOptions: InitCliOptions = {};
+    for (let i = 1; i < argv.length; i++) {
+      const arg = argv[i]!;
+      if (arg === '--help' || arg === '-h') return { action: 'help', options: {} };
+      if (arg === '--harness' || arg.startsWith('--harness=')) {
+        const raw = arg === '--harness' ? argv[++i] : arg.slice('--harness='.length);
+        if (!raw) throw new Error("Flag '--harness' requires a value.");
+        initOptions.harnesses = parseOpenApiHarnesses(raw);
+        continue;
+      }
+      const rootFlag = readFlagValue(argv, i, '--root', 'directory path', '<dir>');
+      if (rootFlag) {
+        initOptions.rootDir = rootFlag.value;
+        i = rootFlag.nextIndex;
+        continue;
+      }
+      throw new Error(`Unknown option for 'init': '${arg}'. Run 'openapi-mcp --help' for usage.`);
+    }
+    return { action: 'init', options: initOptions };
   }
 
   if (argv[0] === 'update') {
@@ -519,6 +548,15 @@ if (isDirectExecution) {
       });
       writeStdout(parsed.options.json ? JSON.stringify(summary, null, 2) : formatOpenApiStatsText(summary));
       process.exit(0);
+    } else if (parsed.action === 'init') {
+      const result = runOpenApiInitCommand(parsed.options);
+      for (const file of result.createdOrUpdated) writeStdout(`  Created/Updated: ${file}`);
+      for (const file of result.skipped) writeStdout(`  Unchanged: ${file}`);
+      for (const err of result.errors) writeStderr(`  Error: ${err}`);
+      if (result.harnesses.includes('antigravity')) {
+        writeStdout('\nAntigravity Global MCP Notice: register openapi-mcp serve in ~/.gemini/antigravity/mcp_config.json (IDE) or ~/.gemini/antigravity-cli/mcp_config.json (CLI).');
+      }
+      process.exit(result.errors.length === 0 ? 0 : 1);
     } else if (parsed.action === 'update') {
       runOpenApiMcpUpdate(parsed.options)
         .then((result) => {
